@@ -1,0 +1,139 @@
+﻿import os
+import tempfile
+os.environ['SECRET_KEY'] = 'test-only-secret-not-for-production'
+os.environ['DATABASE_URL'] = 'sqlite:///' + tempfile.mktemp(suffix='.db').replace('\\','/')
+from fastapi.testclient import TestClient
+from main import app, Base, engine
+Base.metadata.create_all(engine)
+from analysis import analyze_daily
+
+client = TestClient(app)
+def account(email):
+    credentials={'email':email,'password':'long-password-123'}
+    assert client.post('/auth/register',json=credentials).status_code == 201
+    token=client.post('/auth/login',json=credentials).json()['access_token']
+    return {'Authorization':'Bearer '+token}
+
+def test_ownership_and_consent():
+    first=account('first@example.com'); second=account('second@example.com')
+    child=client.post('/children',headers=first,json={'name':'Test','age':12}).json()
+    cid=child['id']
+    assert not any(child['preferences'].values())
+    assert client.get(f'/children/{cid}/activities',headers=second).status_code == 404
+    activity={'category':'screen_time','minutes':60,'occurred_at':'2026-01-01T12:00:00Z','source':'demo'}
+    assert client.post(f'/children/{cid}/activities',headers=first,json=activity).status_code == 403
+    assert client.patch(f'/children/{cid}/preferences',headers=first,json={'screen_time':True}).status_code == 200
+    assert client.post(f'/children/{cid}/activities',headers=first,json=activity).status_code == 201
+    assert client.get(f'/children/{cid}/activities',headers=first).json()[0]['source'] == 'demo'
+    assert client.delete(f'/children/{cid}',headers=first).status_code == 204
+    assert client.get(f'/children/{cid}/activities',headers=first).status_code == 404
+
+def test_analysis_requires_history():
+    assert analyze_daily([30]*14)['status'] == 'insufficient_data'
+    result=analyze_daily([50,55,60,65,70,55,65,60,50,70,55,60,65,70,300])
+    assert result['status'] == 'ready'
+    assert result['observed_minutes'] == 300
+
+
+def test_legacy_device_upload_is_not_authorized_by_preferences_alone():
+    parent = account('legacy-device@example.com')
+    child = client.post('/children', headers=parent, json={'name':'Test','age':12}).json()
+    cid = child['id']
+    assert client.patch(f'/children/{cid}/preferences', headers=parent, json={'screen_time':True}).status_code == 200
+    data = {'category':'screen_time','minutes':5,'occurred_at':'2026-01-01T12:00:00Z','source':'device'}
+    assert client.post(f'/children/{cid}/activities', headers=parent, json=data).status_code == 403
+
+
+def test_synthetic_cloud_sessions_rotate_and_revoke(monkeypatch):
+    monkeypatch.setenv('FIRASAH_CLOUD_MODE', 'synthetic')
+    monkeypatch.setenv('FIRASAH_ENV', 'development')
+    credentials = {'email':'cloud-parent@example.com', 'password':'long-password-123', 'role':'parent'}
+    assert client.post('/api/v1/auth/register', json=credentials).status_code == 201
+    result = client.post('/api/v1/auth/login', json=credentials)
+    assert result.status_code == 200
+    first = result.json()
+    headers = {'Authorization':'Bearer ' + first['access_token']}
+    assert client.get('/api/v1/auth/me', headers=headers).json()['role'] == 'parent'
+    rotated = client.post('/api/v1/auth/refresh', json={'refresh_token':first['refresh_token']})
+    assert rotated.status_code == 200
+    assert client.post('/api/v1/auth/refresh', json={'refresh_token':first['refresh_token']}).status_code == 401
+    new = rotated.json()
+    new_headers = {'Authorization':'Bearer ' + new['access_token']}
+    assert client.post('/api/v1/auth/logout', headers=new_headers).status_code == 200
+    assert client.get('/api/v1/auth/me', headers=new_headers).status_code == 401
+    assert client.post('/api/v1/auth/refresh', json={'refresh_token':new['refresh_token']}).status_code == 401
+    monkeypatch.delenv('FIRASAH_CLOUD_MODE')
+    assert client.post('/api/v1/auth/login', json=credentials).status_code == 503
+    monkeypatch.setenv('FIRASAH_CLOUD_MODE', 'synthetic')
+    monkeypatch.setenv('FIRASAH_ENV', 'production')
+    assert client.post('/api/v1/auth/login', json=credentials).status_code == 503
+
+
+def test_production_refuses_sqlite_configuration(monkeypatch):
+    from main import validate_runtime_configuration
+    import pytest
+    monkeypatch.setenv('FIRASAH_ENV', 'production')
+    with pytest.raises(RuntimeError, match='PostgreSQL'):
+        validate_runtime_configuration()
+
+
+def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
+    monkeypatch.setenv('FIRASAH_CLOUD_MODE', 'synthetic')
+    monkeypatch.setenv('FIRASAH_ENV', 'development')
+    def login(email, role):
+        data = {'email':email, 'password':'long-password-123', 'role':role}
+        assert client.post('/api/v1/auth/register', json=data).status_code == 201
+        return {'Authorization':'Bearer ' + client.post('/api/v1/auth/login', json=data).json()['access_token']}
+    parent = login('pair-parent@example.com', 'parent')
+    child = login('pair-child@example.com', 'child')
+    stranger = login('pair-stranger@example.com', 'parent')
+    assert client.post('/api/v1/pairing/invitations', headers=child).status_code == 403
+    expired = client.post('/api/v1/pairing/invitations', headers=parent).json()
+    from sqlalchemy.orm import Session
+    from main import SyntheticInvitation
+    with Session(engine) as session:
+        invitation_record = session.get(SyntheticInvitation, expired['invitation_id'])
+        invitation_record.expires_at = 1
+        session.commit()
+    assert client.post('/api/v1/pairing/redeem', headers=child, json={'token':expired['token']}).status_code == 409
+    invitation = client.post('/api/v1/pairing/invitations', headers=parent).json()
+    preview = client.post('/api/v1/pairing/preview', headers=child, json={'token':invitation['token']})
+    assert preview.status_code == 200 and preview.json()['parent_email'] == 'pair-parent@example.com'
+    assert client.post('/api/v1/pairing/redeem', headers=stranger, json={'token':invitation['token']}).status_code == 403
+    redeemed = client.post('/api/v1/pairing/redeem', headers=child, json={'token':invitation['token']})
+    assert redeemed.status_code == 200
+    assert client.post('/api/v1/pairing/redeem', headers=child, json={'token':invitation['token']}).status_code == 409
+    ident = redeemed.json()['invitation_id']
+    assert client.get(f'/api/v1/pairing/invitations/{ident}', headers=stranger).status_code == 404
+    assert client.get(f'/api/v1/pairing/invitations/{ident}', headers=parent).json()['status'] == 'pending'
+    assert client.post(f'/api/v1/pairing/{ident}/approve', headers=stranger).status_code == 404
+    assert client.get('/api/v1/family/children', headers=parent).json() == []
+    assert client.post(f'/api/v1/pairing/{ident}/approve', headers=parent).status_code == 200
+    relationships = client.get('/api/v1/family/children', headers=parent).json()
+    assert len(relationships) == 1
+    relationship = relationships[0]['relationship_id']
+    assert client.get('/api/v1/family/relationships', headers=child).json()[0]['relationship_id'] == relationship
+    assert client.get('/api/v1/family/children', headers=stranger).json() == []
+    device_response = client.post('/api/v1/devices/register', headers=child, json={'relationship_id':relationship})
+    assert device_response.status_code == 201
+    device = device_response.json()
+    device_headers = {'Authorization':'Bearer ' + device['credential']}
+    batch = {'batch_id':'synthetic-batch-1', 'day':'2020-01-01', 'minutes':42}
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
+    assert client.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json={**batch, 'minutes':43}).status_code == 422
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 200
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 200
+    from concurrent.futures import ThreadPoolExecutor
+    second = {'batch_id':'synthetic-batch-2', 'day':'2020-01-02', 'minutes':84}
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = list(executor.map(lambda _: client.post('/api/v1/usage/batches', headers=device_headers, json=second).status_code, range(2)))
+    assert attempts == [200, 200]
+    linked = client.get('/api/v1/family/children', headers=parent).json()
+    assert linked[0]['last_sync'] is not None
+    records = client.get('/api/v1/family/usage', headers=parent).json()
+    assert sorted(r['minutes'] for r in records) == [42, 84]
+    assert all(r['relationship_id'] == relationship for r in records)
+    assert client.get('/api/v1/family/usage', headers=stranger).json() == []
+    assert client.delete(f'/api/v1/family/relationships/{relationship}', headers=parent).status_code == 200
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403

@@ -1,0 +1,485 @@
+import os
+import hashlib
+import secrets
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal
+import jwt
+from fastapi import FastAPI, Depends, HTTPException, Header, Cookie, Response
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pwdlib import PasswordHash
+from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
+
+DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./firasah.db')
+SECRET = os.getenv('SECRET_KEY', '')
+engine = create_engine(DATABASE_URL, connect_args={'check_same_thread': False} if DATABASE_URL.startswith('sqlite') else {})
+class Base(DeclarativeBase): pass
+class User(Base):
+    __tablename__ = 'users'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
+    password: Mapped[str] = mapped_column(String(255))
+class Child(Base):
+    __tablename__ = 'children'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    age: Mapped[int] = mapped_column(Integer)
+    screen_time: Mapped[bool] = mapped_column(Boolean, default=False)
+    apps: Mapped[bool] = mapped_column(Boolean, default=False)
+    websites: Mapped[bool] = mapped_column(Boolean, default=False)
+    sessions: Mapped[bool] = mapped_column(Boolean, default=False)
+class Activity(Base):
+    __tablename__ = 'activities'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    child_id: Mapped[int] = mapped_column(ForeignKey('children.id', ondelete='CASCADE'), index=True)
+    category: Mapped[str] = mapped_column(String(20))
+    minutes: Mapped[float] = mapped_column(Float)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    source: Mapped[str] = mapped_column(String(20))
+
+class CloudUser(Base):
+    __tablename__ = 'cloud_users'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(10))
+
+class CloudSession(Base):
+    __tablename__ = 'cloud_sessions'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    refresh_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+class SyntheticInvitation(Base):
+    __tablename__ = 'synthetic_invitations'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    parent_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    child_id: Mapped[str | None] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), nullable=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(20))
+
+class SyntheticRelationship(Base):
+    __tablename__ = 'synthetic_relationships'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    invitation_id: Mapped[str] = mapped_column(ForeignKey('synthetic_invitations.id', ondelete='CASCADE'), unique=True)
+    parent_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    child_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+class SyntheticDevice(Base):
+    __tablename__ = 'synthetic_devices'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    relationship_id: Mapped[str] = mapped_column(ForeignKey('synthetic_relationships.id', ondelete='CASCADE'), index=True)
+    credential_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    daily_usage: Mapped[bool] = mapped_column(Boolean, default=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class SyntheticBatch(Base):
+    __tablename__ = 'synthetic_batches'
+    __table_args__ = (UniqueConstraint('device_id', 'batch_id', name='uq_synthetic_device_batch'),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey('synthetic_devices.id', ondelete='CASCADE'), index=True)
+    batch_id: Mapped[str] = mapped_column(String(64))
+    day: Mapped[str] = mapped_column(String(10))
+    minutes: Mapped[int] = mapped_column(Integer)
+
+def validate_runtime_configuration():
+    if os.getenv('FIRASAH_ENV') == 'production':
+        if not DATABASE_URL.startswith(('postgresql://', 'postgresql+psycopg://')):
+            raise RuntimeError('PostgreSQL is required in production')
+        if len(SECRET) < 32:
+            raise RuntimeError('A strong SECRET_KEY is required in production')
+        if os.getenv('FIRASAH_CLOUD_MODE') == 'synthetic':
+            raise RuntimeError('Synthetic cloud mode is not allowed in production')
+
+@asynccontextmanager
+async def lifespan(_app):
+    validate_runtime_configuration()
+    yield
+
+app = FastAPI(title='Firasah API', lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv('FRONTEND_ORIGIN','http://localhost:3000').split(','), allow_methods=['GET','POST','PATCH','DELETE'], allow_headers=['Authorization','Content-Type'], allow_credentials=True)
+hasher = PasswordHash.recommended()
+def db():
+    with Session(engine) as s: yield s
+class Credentials(BaseModel):
+    email: str
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, value):
+        value = value.strip().lower()
+        if os.getenv('FIRASAH_DEMO') == '1' and value == 'parent@firasah.test': return value
+        from pydantic import TypeAdapter
+        return str(TypeAdapter(EmailStr).validate_python(value))
+    password: str = Field(min_length=10, max_length=128)
+class ChildInput(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    age: int = Field(ge=1,le=17)
+class Preferences(BaseModel):
+    screen_time: bool = False
+    apps: bool = False
+    websites: bool = False
+    sessions: bool = False
+class ActivityInput(BaseModel):
+    category: Literal['screen_time','apps','websites','sessions']
+    minutes: float = Field(ge=0,le=1440)
+    occurred_at: datetime
+    source: Literal['demo','device']
+def current_user(authorization: str = Header(default=''), firasah_session: str = Cookie(default=''), s: Session = Depends(db)):
+    if not SECRET: raise HTTPException(503, 'SECRET_KEY must be configured')
+    try:
+        token = authorization[7:] if authorization.startswith('Bearer ') else firasah_session
+        payload = jwt.decode(token, SECRET, algorithms=['HS256'])
+        user = s.get(User, int(payload['sub']))
+        if not user: raise ValueError()
+        return user
+    except (ValueError, KeyError, jwt.PyJWTError): raise HTTPException(401, 'Invalid or expired session')
+def owned(s, uid, cid):
+    child = s.scalar(select(Child).where(Child.id == cid, Child.owner_id == uid))
+    if not child: raise HTTPException(404, 'Child not found')
+    return child
+def child_dict(c):
+    return {'id':c.id,'name':c.name,'age':c.age,'preferences':{k:getattr(c,k) for k in ('screen_time','apps','websites','sessions')}}
+@app.get('/health')
+def health(): return {'status':'ok'}
+@app.post('/auth/register', status_code=201)
+def register(data: Credentials, s: Session = Depends(db)):
+    email = data.email.lower()
+    if s.scalar(select(User).where(User.email == email)): raise HTTPException(409,'Email already registered')
+    s.add(User(email=email,password=hasher.hash(data.password))); s.commit()
+    return {'message':'Account created'}
+@app.post('/auth/login')
+def login(data: Credentials, response: Response, s: Session = Depends(db)):
+    user = s.scalar(select(User).where(User.email == data.email.lower()))
+    if not user or not hasher.verify(data.password,user.password): raise HTTPException(401,'Invalid credentials')
+    if not SECRET: raise HTTPException(503,'SECRET_KEY must be configured')
+    token = jwt.encode({'sub':str(user.id),'exp':datetime.now(timezone.utc)+timedelta(hours=1)},SECRET,algorithm='HS256')
+    response.set_cookie('firasah_session', token, httponly=True, secure=os.getenv('COOKIE_SECURE','1') == '1', samesite='lax', max_age=3600, path='/')
+    return {'access_token':token,'token_type':'bearer'}
+@app.get('/auth/me')
+def me(firasah_session: str = Cookie(default=''), s: Session = Depends(db)):
+    try:
+        user = current_user('', firasah_session, s)
+        return {'authenticated': True, 'email': user.email}
+    except HTTPException:
+        return {'authenticated': False}
+@app.post('/auth/logout')
+def logout(response: Response):
+    response.delete_cookie('firasah_session', path='/')
+    return {'message':'Signed out'}
+@app.get('/children')
+def children(u: User = Depends(current_user), s: Session = Depends(db)):
+    return [child_dict(c) for c in s.scalars(select(Child).where(Child.owner_id == u.id))]
+@app.post('/children',status_code=201)
+def add_child(data: ChildInput, u: User = Depends(current_user), s: Session = Depends(db)):
+    c=Child(owner_id=u.id,**data.model_dump()); s.add(c); s.commit(); s.refresh(c); return child_dict(c)
+@app.patch('/children/{cid}/preferences')
+def preferences(cid: int, data: Preferences, u: User = Depends(current_user), s: Session = Depends(db)):
+    c=owned(s,u.id,cid)
+    for k,v in data.model_dump().items(): setattr(c,k,v)
+    s.commit(); return child_dict(c)
+@app.delete('/children/{cid}',status_code=204)
+def delete_child(cid: int, u: User = Depends(current_user), s: Session = Depends(db)):
+    c=owned(s,u.id,cid)
+    for a in s.scalars(select(Activity).where(Activity.child_id == cid)): s.delete(a)
+    s.delete(c); s.commit()
+@app.post('/children/{cid}/activities', status_code=201)
+def ingest(cid: int, data: ActivityInput, u: User = Depends(current_user), s: Session = Depends(db)):
+    c=owned(s,u.id,cid)
+    if data.source == 'device': raise HTTPException(403, 'Device ingestion is not authorized')
+    if not getattr(c,data.category): raise HTTPException(403,'Monitoring category is disabled')
+    a=Activity(child_id=cid,**data.model_dump()); s.add(a); s.commit(); return {'id':a.id}
+@app.get('/children/{cid}/activities')
+def activities(cid: int, u: User = Depends(current_user), s: Session = Depends(db)):
+    owned(s,u.id,cid)
+    return [{'id':a.id,'category':a.category,'minutes':a.minutes,'occurred_at':a.occurred_at,'source':a.source} for a in s.scalars(select(Activity).where(Activity.child_id == cid).order_by(Activity.occurred_at.desc()).limit(500))]
+
+# Isolated, synthetic-only development authentication. This is deliberately
+# unavailable by default and cannot authorize child-device data collection.
+class CloudCredentials(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    email: EmailStr
+    password: str = Field(min_length=10, max_length=128)
+    role: Literal['parent', 'child']
+
+class RefreshRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    refresh_token: str = Field(min_length=20, max_length=256)
+
+def synthetic_cloud_only():
+    if os.getenv('FIRASAH_ENV') != 'development' or os.getenv('FIRASAH_CLOUD_MODE') != 'synthetic':
+        raise HTTPException(503, 'Cloud mode is not available')
+    if not SECRET:
+        raise HTTPException(503, 'Cloud mode is not configured')
+
+def _cloud_access(user: CloudUser, session_id: str) -> str:
+    now = int(time.time())
+    return jwt.encode({'sub':user.id, 'sid':session_id, 'kind':'cloud_access',
+                       'aud':'firasah-cloud-synthetic', 'iat':now, 'exp':now+900}, SECRET, algorithm='HS256')
+
+def _refresh_hash(token: str) -> str:
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+def _new_refresh(session_id: str) -> str:
+    return session_id + '.' + secrets.token_urlsafe(32)
+
+def cloud_current(authorization: str = Header(default=''), s: Session = Depends(db)):
+    synthetic_cloud_only()
+    try:
+        if not authorization.startswith('Bearer '): raise ValueError()
+        payload = jwt.decode(authorization[7:], SECRET, algorithms=['HS256'], audience='firasah-cloud-synthetic', options={'require':['exp','iat','sub','sid']})
+        if payload.get('kind') != 'cloud_access': raise ValueError()
+        session = s.get(CloudSession, payload['sid'])
+        if not session or session.revoked or session.expires_at <= int(time.time()) or session.user_id != payload['sub']:
+            raise ValueError()
+        user = s.get(CloudUser, session.user_id)
+        if not user: raise ValueError()
+        return user, session
+    except (ValueError, KeyError, jwt.PyJWTError):
+        raise HTTPException(401, 'Invalid or expired session')
+
+@app.post('/api/v1/auth/register', status_code=201)
+def cloud_register(data: CloudCredentials, s: Session = Depends(db)):
+    synthetic_cloud_only()
+    email = str(data.email).strip().lower()
+    if not email.endswith('@example.com'):
+        raise HTTPException(400, 'Synthetic example.com accounts only')
+    s.add(CloudUser(id=str(uuid.uuid4()), email=email, password_hash=hasher.hash(data.password), role=data.role))
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409, 'Account unavailable')
+    return {'message':'Synthetic account created', 'synthetic':True}
+
+@app.post('/api/v1/auth/login')
+def cloud_login(data: CloudCredentials, s: Session = Depends(db)):
+    synthetic_cloud_only()
+    user = s.scalar(select(CloudUser).where(CloudUser.email == str(data.email).strip().lower()))
+    if not user or user.role != data.role or not hasher.verify(data.password, user.password_hash):
+        raise HTTPException(401, 'Invalid credentials')
+    session_id = str(uuid.uuid4())
+    refresh = _new_refresh(session_id)
+    s.add(CloudSession(id=session_id, user_id=user.id, refresh_hash=_refresh_hash(refresh), expires_at=int(time.time())+30*86400, revoked=False))
+    s.commit()
+    return {'access_token':_cloud_access(user, session_id), 'refresh_token':refresh, 'token_type':'bearer', 'synthetic':True}
+
+@app.post('/api/v1/auth/refresh')
+def cloud_refresh(data: RefreshRequest, s: Session = Depends(db)):
+    synthetic_cloud_only()
+    old = data.refresh_token
+    session_id = old.split('.', 1)[0]
+    new = _new_refresh(session_id)
+    result = s.execute(update(CloudSession).where(CloudSession.id == session_id, CloudSession.refresh_hash == _refresh_hash(old), CloudSession.revoked.is_(False), CloudSession.expires_at > int(time.time())).values(refresh_hash=_refresh_hash(new)))
+    if result.rowcount != 1:
+        s.rollback()
+        raise HTTPException(401, 'Invalid or expired session')
+    session = s.get(CloudSession, session_id)
+    user = s.get(CloudUser, session.user_id)
+    if not user:
+        s.rollback()
+        raise HTTPException(401, 'Invalid or expired session')
+    s.commit()
+    return {'access_token':_cloud_access(user, session_id), 'refresh_token':new, 'token_type':'bearer', 'synthetic':True}
+
+@app.get('/api/v1/auth/me')
+def cloud_me(identity = Depends(cloud_current)):
+    user, _ = identity
+    return {'id':user.id, 'email':user.email, 'role':user.role, 'synthetic':True}
+
+@app.post('/api/v1/auth/logout')
+def cloud_logout(identity = Depends(cloud_current), s: Session = Depends(db)):
+    _, session = identity
+    s.execute(update(CloudSession).where(CloudSession.id == session.id).values(revoked=True))
+    s.commit()
+    return {'message':'Signed out'}
+
+class PairToken(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    token: str = Field(min_length=30, max_length=128)
+
+def cloud_role(identity, role):
+    user, _ = identity
+    if user.role != role: raise HTTPException(403, 'Role not permitted')
+    return user
+
+@app.post('/api/v1/pairing/invitations', status_code=201)
+def synthetic_invite(identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    token = secrets.token_urlsafe(32)
+    invitation = SyntheticInvitation(id=str(uuid.uuid4()), parent_id=parent.id, child_id=None,
+        token_hash=_refresh_hash(token), expires_at=int(time.time())+600, status='open')
+    s.add(invitation)
+    s.commit()
+    return {'invitation_id':invitation.id, 'token':token, 'expires_at':invitation.expires_at, 'synthetic':True}
+
+@app.post('/api/v1/pairing/redeem')
+def synthetic_redeem(data: PairToken, identity = Depends(cloud_current), s: Session = Depends(db)):
+    child = cloud_role(identity, 'child')
+    token_hash = _refresh_hash(data.token)
+    result = s.execute(update(SyntheticInvitation).where(SyntheticInvitation.token_hash == token_hash,
+        SyntheticInvitation.status == 'open', SyntheticInvitation.expires_at > int(time.time()))
+        .values(status='pending', child_id=child.id))
+    if result.rowcount != 1:
+        s.rollback()
+        raise HTTPException(409, 'Invitation unavailable')
+    invitation = s.scalar(select(SyntheticInvitation).where(SyntheticInvitation.token_hash == token_hash))
+    s.commit()
+    return {'invitation_id':invitation.id, 'status':'pending', 'synthetic':True}
+
+@app.post('/api/v1/pairing/preview')
+def synthetic_preview(data: PairToken, identity = Depends(cloud_current), s: Session = Depends(db)):
+    cloud_role(identity, 'child')
+    invitation = s.scalar(select(SyntheticInvitation).where(SyntheticInvitation.token_hash == _refresh_hash(data.token), SyntheticInvitation.status == 'open', SyntheticInvitation.expires_at > int(time.time())))
+    if not invitation: raise HTTPException(404, 'Invitation unavailable')
+    parent = s.get(CloudUser, invitation.parent_id)
+    return {'parent_email':parent.email, 'expires_at':invitation.expires_at, 'categories':['fictional daily usage fixtures'], 'synthetic':True}
+
+@app.get('/api/v1/pairing/invitations/{invitation_id}')
+def synthetic_invitation_status(invitation_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    invitation = s.scalar(select(SyntheticInvitation).where(SyntheticInvitation.id == invitation_id, SyntheticInvitation.parent_id == parent.id))
+    if not invitation: raise HTTPException(404, 'Invitation not found')
+    child = s.get(CloudUser, invitation.child_id) if invitation.child_id else None
+    return {'status':invitation.status, 'child_email':child.email if child else None, 'expires_at':invitation.expires_at, 'synthetic':True}
+
+@app.post('/api/v1/pairing/{invitation_id}/approve')
+def synthetic_approve(invitation_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    invitation = s.scalar(select(SyntheticInvitation).where(SyntheticInvitation.id == invitation_id, SyntheticInvitation.parent_id == parent.id))
+    if not invitation: raise HTTPException(404, 'Invitation not found')
+    result = s.execute(update(SyntheticInvitation).where(SyntheticInvitation.id == invitation_id,
+        SyntheticInvitation.parent_id == parent.id, SyntheticInvitation.status == 'pending',
+        SyntheticInvitation.expires_at > int(time.time())).values(status='approved'))
+    if result.rowcount != 1:
+        s.rollback()
+        raise HTTPException(409, 'Invitation unavailable')
+    s.add(SyntheticRelationship(id=str(uuid.uuid4()), invitation_id=invitation.id, parent_id=parent.id, child_id=invitation.child_id, revoked=False))
+    s.commit()
+    return {'status':'approved', 'synthetic':True}
+
+@app.get('/api/v1/family/children')
+def synthetic_children(identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    relationships = s.scalars(select(SyntheticRelationship).where(SyntheticRelationship.parent_id == parent.id, SyntheticRelationship.revoked.is_(False)))
+    result = []
+    for r in relationships:
+        devices = list(s.scalars(select(SyntheticDevice).where(SyntheticDevice.relationship_id == r.id, SyntheticDevice.revoked.is_(False))))
+        syncs = [d.last_synced_at.replace(tzinfo=timezone.utc) if d.last_synced_at.tzinfo is None else d.last_synced_at for d in devices if d.last_synced_at is not None]
+        child = s.get(CloudUser, r.child_id)
+        result.append({'relationship_id':r.id, 'child_id':r.child_id, 'child_email':child.email if child else None,
+                       'device_count':len(devices), 'last_sync':max(syncs).isoformat() if syncs else None, 'synthetic':True})
+    return result
+
+@app.get('/api/v1/family/relationships')
+def synthetic_child_relationships(identity = Depends(cloud_current), s: Session = Depends(db)):
+    child = cloud_role(identity, 'child')
+    relations = s.scalars(select(SyntheticRelationship).where(SyntheticRelationship.child_id == child.id, SyntheticRelationship.revoked.is_(False)))
+    return [{'relationship_id':r.id, 'parent_email':s.get(CloudUser, r.parent_id).email, 'synthetic':True} for r in relations]
+
+class SyntheticDeviceRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    relationship_id: str = Field(min_length=36, max_length=36)
+
+class SyntheticConsent(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    device_id: str = Field(min_length=36, max_length=36)
+    daily_usage: bool
+
+class SyntheticUsage(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    batch_id: str = Field(min_length=1, max_length=64, pattern=r'^[a-zA-Z0-9_-]+$')
+    day: date
+    minutes: int = Field(ge=0, le=1440)
+
+@app.post('/api/v1/devices/register', status_code=201)
+def synthetic_register_device(data: SyntheticDeviceRequest, identity = Depends(cloud_current), s: Session = Depends(db)):
+    child = cloud_role(identity, 'child')
+    relation = s.scalar(select(SyntheticRelationship).where(SyntheticRelationship.id == data.relationship_id, SyntheticRelationship.child_id == child.id, SyntheticRelationship.revoked.is_(False)))
+    if not relation: raise HTTPException(404, 'Relationship not found')
+    device_id = str(uuid.uuid4())
+    credential = _new_refresh(device_id)
+    s.add(SyntheticDevice(id=device_id, relationship_id=relation.id, credential_hash=_refresh_hash(credential), expires_at=int(time.time())+86400, daily_usage=False, revoked=False))
+    s.commit()
+    return {'device_id':device_id, 'credential':credential, 'synthetic':True}
+
+@app.put('/api/v1/monitoring/preferences')
+def synthetic_consent(data: SyntheticConsent, identity = Depends(cloud_current), s: Session = Depends(db)):
+    child = cloud_role(identity, 'child')
+    device = s.scalar(select(SyntheticDevice).join(SyntheticRelationship).where(SyntheticDevice.id == data.device_id, SyntheticRelationship.child_id == child.id, SyntheticRelationship.revoked.is_(False), SyntheticDevice.revoked.is_(False)))
+    if not device: raise HTTPException(404, 'Device not found')
+    device.daily_usage = data.daily_usage
+    s.commit()
+    return {'daily_usage':device.daily_usage, 'synthetic':True}
+
+def synthetic_device(authorization: str = Header(default=''), s: Session = Depends(db)):
+    synthetic_cloud_only()
+    if not authorization.startswith('Bearer '): raise HTTPException(401, 'Invalid device credential')
+    token = authorization[7:]
+    if len(token) > 256: raise HTTPException(401, 'Invalid device credential')
+    device = s.get(SyntheticDevice, token.split('.', 1)[0])
+    if not device or not secrets.compare_digest(device.credential_hash, _refresh_hash(token)):
+        raise HTTPException(401, 'Invalid device credential')
+    relation = s.get(SyntheticRelationship, device.relationship_id)
+    if not relation or relation.revoked or device.revoked or device.expires_at <= int(time.time()) or not device.daily_usage:
+        raise HTTPException(403, 'Device or consent unavailable')
+    return device, relation
+
+@app.post('/api/v1/usage/batches')
+def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device), s: Session = Depends(db)):
+    # Never accept arbitrary child/device records through the fictional-consent
+    # prototype. A real ingestion path requires a separately verified gate.
+    fixtures = {'synthetic-batch-1': ('2020-01-01', 42), 'synthetic-batch-2': ('2020-01-02', 84)}
+    if fixtures.get(data.batch_id) != (data.day.isoformat(), data.minutes):
+        raise HTTPException(422, 'Only fixed synthetic fixtures are accepted')
+    device, _ = identity
+    existing = s.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == device.id, SyntheticBatch.batch_id == data.batch_id))
+    if existing:
+        if existing.day != data.day.isoformat() or existing.minutes != data.minutes: raise HTTPException(409, 'Batch identifier already used')
+        device.last_synced_at = datetime.now(timezone.utc)
+        s.commit()
+        return {'acknowledged':data.batch_id, 'synthetic':True}
+    s.add(SyntheticBatch(id=str(uuid.uuid4()), device_id=device.id, batch_id=data.batch_id, day=data.day.isoformat(), minutes=data.minutes))
+    device.last_synced_at = datetime.now(timezone.utc)
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        # A concurrent worker may have committed the identical batch first.
+        # Treat that as the same acknowledgement, but never acknowledge a
+        # conflicting payload or bypass a revocation after the rollback.
+        fresh = s.get(SyntheticDevice, device.id)
+        relation = s.get(SyntheticRelationship, fresh.relationship_id) if fresh else None
+        if not fresh or not relation or fresh.revoked or relation.revoked or not fresh.daily_usage or fresh.expires_at <= int(time.time()):
+            raise HTTPException(403, 'Device or consent unavailable')
+        existing = s.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == fresh.id, SyntheticBatch.batch_id == data.batch_id))
+        if existing and existing.day == data.day.isoformat() and existing.minutes == data.minutes:
+            return {'acknowledged':data.batch_id, 'synthetic':True}
+        raise HTTPException(409, 'Batch identifier already used')
+    return {'acknowledged':data.batch_id, 'synthetic':True}
+
+@app.get('/api/v1/family/usage')
+def synthetic_usage(identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    rows = s.execute(select(SyntheticBatch, SyntheticDevice.relationship_id).join(SyntheticDevice).join(SyntheticRelationship).where(SyntheticRelationship.parent_id == parent.id, SyntheticRelationship.revoked.is_(False)).order_by(SyntheticBatch.day.desc()).limit(500))
+    return [{'day':r.day, 'minutes':r.minutes, 'relationship_id':relationship_id, 'synthetic':True} for r, relationship_id in rows]
+
+@app.delete('/api/v1/family/relationships/{relationship_id}')
+def synthetic_revoke(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    user, _ = identity
+    relation = s.scalar(select(SyntheticRelationship).where(SyntheticRelationship.id == relationship_id, (SyntheticRelationship.parent_id == user.id) | (SyntheticRelationship.child_id == user.id)))
+    if not relation: raise HTTPException(404, 'Relationship not found')
+    relation.revoked = True
+    s.commit()
+    return {'revoked':True, 'synthetic':True}
