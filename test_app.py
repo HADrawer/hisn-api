@@ -77,6 +77,21 @@ def test_production_refuses_sqlite_configuration(monkeypatch):
         validate_runtime_configuration()
 
 
+def test_refresh_token_is_single_use_under_concurrent_requests(monkeypatch):
+    """A stolen refresh token must not yield two successor sessions."""
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setenv('FIRASAH_CLOUD_MODE', 'synthetic')
+    monkeypatch.setenv('FIRASAH_ENV', 'development')
+    credentials = {'email':'refresh-race@example.com', 'password':'long-password-123', 'role':'child'}
+    assert client.post('/api/v1/auth/register', json=credentials).status_code == 201
+    token = client.post('/api/v1/auth/login', json=credentials).json()['refresh_token']
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _: client.post('/api/v1/auth/refresh', json={'refresh_token':token}), range(2)))
+    assert sorted(response.status_code for response in responses) == [200, 401]
+    successful = next(response.json() for response in responses if response.status_code == 200)
+    assert client.get('/api/v1/auth/me', headers={'Authorization':'Bearer ' + successful['access_token']}).status_code == 200
+
+
 def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     monkeypatch.setenv('FIRASAH_CLOUD_MODE', 'synthetic')
     monkeypatch.setenv('FIRASAH_ENV', 'development')
