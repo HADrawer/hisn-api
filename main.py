@@ -443,7 +443,20 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
     fixtures = {'synthetic-batch-1': ('2020-01-01', 42), 'synthetic-batch-2': ('2020-01-02', 84)}
     if fixtures.get(data.batch_id) != (data.day.isoformat(), data.minutes):
         raise HTTPException(422, 'Only fixed synthetic fixtures are accepted')
-    device, _ = identity
+    checked_device, checked_relation = identity
+    # Serialize ingestion with revocation/consent updates on PostgreSQL and
+    # refresh objects already loaded during credential verification. A request
+    # authorized before revocation must not write after revocation commits.
+    relation = s.scalar(select(SyntheticRelationship).where(
+        SyntheticRelationship.id == checked_relation.id
+    ).with_for_update().execution_options(populate_existing=True))
+    device = s.scalar(select(SyntheticDevice).where(
+        SyntheticDevice.id == checked_device.id
+    ).with_for_update().execution_options(populate_existing=True))
+    if (not relation or relation.revoked or not device or device.revoked
+            or device.relationship_id != relation.id or not device.daily_usage
+            or device.expires_at <= int(time.time())):
+        raise HTTPException(403, 'Device or consent unavailable')
     existing = s.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == device.id, SyntheticBatch.batch_id == data.batch_id))
     if existing:
         if existing.day != data.day.isoformat() or existing.minutes != data.minutes: raise HTTPException(409, 'Batch identifier already used')

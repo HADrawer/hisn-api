@@ -1,4 +1,5 @@
 import pytest
+import certifi
 
 from preview_db import validate_preview_url
 
@@ -8,7 +9,7 @@ def test_preview_url_requires_distinct_explicit_neon_endpoints():
     validated = validate_preview_url(url, 'ep-preview', 'ep-production')
     assert validated.host.startswith('ep-preview')
     assert validated.query['sslmode'] == 'verify-full'
-    assert validated.query['sslrootcert'] == 'system'
+    assert validated.query['sslrootcert'] == certifi.where()
     for preview, production in [('', 'ep-production'), ('ep-preview', ''), ('ep-preview', 'ep-preview'), ('ep-wrong', 'ep-production')]:
         with pytest.raises(ValueError):
             validate_preview_url(url, preview, production)

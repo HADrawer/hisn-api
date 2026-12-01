@@ -150,5 +150,18 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     assert sorted(r['minutes'] for r in records) == [42, 84]
     assert all(r['relationship_id'] == relationship for r in records)
     assert client.get('/api/v1/family/usage', headers=stranger).json() == []
+    # Simulate a request whose credential was checked just before revocation.
+    # The ingest operation must re-check authorization at the write boundary.
+    from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest
+    from fastapi import HTTPException
+    import pytest
+    with Session(engine) as stale_session:
+        stale_device = stale_session.get(SyntheticDevice, device['device_id'])
+        stale_relationship = stale_session.get(SyntheticRelationship, relationship)
+        stale_session.expunge_all()
     assert client.delete(f'/api/v1/family/relationships/{relationship}', headers=parent).status_code == 200
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
+    with Session(engine) as write_session:
+        with pytest.raises(HTTPException) as revoked:
+            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relationship), write_session)
+        assert revoked.value.status_code == 403

@@ -6,6 +6,7 @@ It never uses DATABASE_URL, which may point at Production.
 import json
 import os
 
+import certifi
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 
@@ -28,7 +29,7 @@ def validate_preview_url(raw_url, preview_endpoint, production_endpoint):
         # The standard Neon URI may request encryption without authenticating
         # the server. Require hostname and CA verification for this tool.
         return url.set(drivername='postgresql+psycopg').update_query_dict(
-            {'sslmode':'verify-full', 'sslrootcert':'system'})
+            {'sslmode':'verify-full', 'sslrootcert':certifi.where()})
     except Exception:
         raise ValueError('Invalid isolated Preview connection') from None
 
