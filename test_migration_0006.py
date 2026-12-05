@@ -15,8 +15,9 @@ def test_guardian_migration_upgrades_fresh_database(tmp_path):
         tables = inspect(engine).get_table_names()
         assert 'guardian_authorizations' in tables
         assert 'monitoring_consents' in tables
+        assert 'privacy_audit_events' in tables
         with engine.connect() as connection:
-            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0006'
+            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0007'
     finally:
         engine.dispose()
 
@@ -27,3 +28,4 @@ def test_migrations_render_postgresql_sql_without_connecting():
     assert result.returncode == 0, result.stderr
     assert 'CREATE TABLE guardian_authorizations' in result.stdout
     assert 'CREATE TABLE monitoring_consents' in result.stdout
+    assert 'CREATE TABLE privacy_audit_events' in result.stdout

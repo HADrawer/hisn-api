@@ -11,7 +11,7 @@ from fastapi import FastAPI, Depends, HTTPException, Header, Cookie, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from pwdlib import PasswordHash
-from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, select, update
+from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, select, update, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 
@@ -111,6 +111,13 @@ class MonitoringConsent(Base):
     policy_version: Mapped[str] = mapped_column(String(32))
     event: Mapped[str] = mapped_column(String(16))
     actor_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'))
+    occurred_at: Mapped[int] = mapped_column(BigInteger)
+
+class PrivacyAuditEvent(Base):
+    __tablename__ = 'privacy_audit_events'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    relationship_id: Mapped[str] = mapped_column(ForeignKey('synthetic_relationships.id', ondelete='CASCADE'), index=True)
+    event: Mapped[str] = mapped_column(String(32))
     occurred_at: Mapped[int] = mapped_column(BigInteger)
 
 def validate_runtime_configuration():
@@ -463,6 +470,36 @@ def synthetic_renew_device(device_id: str, identity = Depends(cloud_current), s:
     device.expires_at = int(time.time()) + 86400
     s.commit()
     return {'device_id':device.id, 'credential':credential, 'synthetic':True}
+
+
+@app.delete('/api/v1/devices/{device_id}')
+def synthetic_remove_device(device_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    child = cloud_role(identity, 'child')
+    original = s.get(SyntheticDevice, device_id)
+    if not original:
+        raise HTTPException(404, 'Device unavailable')
+    relation = s.scalar(select(SyntheticRelationship).where(
+        SyntheticRelationship.id == original.relationship_id,
+        SyntheticRelationship.child_id == child.id
+    ).with_for_update().execution_options(populate_existing=True))
+    device = s.scalar(select(SyntheticDevice).where(
+        SyntheticDevice.id == device_id
+    ).with_for_update().execution_options(populate_existing=True))
+    if not relation or not device or device.relationship_id != relation.id:
+        raise HTTPException(404, 'Device unavailable')
+    if not device.revoked:
+        # Keep a revoked tombstone: a queued upload using this credential cannot
+        # recreate deleted activity, and repeated deletes are harmless.
+        device.revoked = True
+        device.daily_usage = False
+        device.credential_hash = _refresh_hash(_new_refresh(device.id))
+        device.expires_at = 0
+        device.last_synced_at = None
+        s.execute(delete(SyntheticBatch).where(SyntheticBatch.device_id == device.id))
+        s.add(PrivacyAuditEvent(id=str(uuid.uuid4()), relationship_id=relation.id,
+                                event='device_removed', occurred_at=int(time.time())))
+        s.commit()
+    return {'removed':True, 'synthetic':True}
 
 @app.put('/api/v1/monitoring/preferences')
 def synthetic_consent(data: SyntheticConsent, identity = Depends(cloud_current), s: Session = Depends(db)):
