@@ -105,8 +105,21 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
         session.commit()
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
     assert api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=stranger).status_code == 403
+    # Preserve the identity checked before rotation to exercise the actual
+    # PostgreSQL write-time check after the new credential commits.
+    from main import SyntheticRelationship, SyntheticUsage, synthetic_ingest
+    from fastapi import HTTPException
+    with Session(engine) as session:
+        stale_device = session.get(SyntheticDevice, device['device_id'])
+        stale_relationship = session.get(SyntheticRelationship, relationship)
+        _, stale_session = cloud_current(authorization=child['Authorization'], s=session)
+        session.expunge_all()
     renewed = api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child)
     assert renewed.status_code == 200
+    with Session(engine) as session:
+        with pytest.raises(HTTPException) as rejected:
+            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relationship, stale_session), session)
+        assert rejected.value.status_code == 401
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
     device_headers = {'Authorization':'Bearer ' + renewed.json()['credential'], 'X-Cloud-Authorization':child['Authorization']}
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -114,6 +127,9 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
     assert results == [200, 200]
     assert [record['minutes'] for record in api.get('/api/v1/family/usage', headers=parent).json()] == [42]
     assert api.get('/api/v1/family/usage', headers=stranger).json() == []
+    assert api.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':False}).status_code == 200
+    assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
+    assert api.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
     from fastapi import HTTPException
     from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest, cloud_current
     with Session(engine) as session:
