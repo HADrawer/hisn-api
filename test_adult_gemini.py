@@ -37,3 +37,22 @@ def test_streams_context_using_server_header_and_sanitizes_provider_errors(monke
             with pytest.raises(ProviderError, match='AI service unavailable'):
                 _ = [chunk async for chunk in adult_provider(client=client).stream([('user', 'test')])]
     asyncio.run(run())
+
+
+def test_adult_console_preserves_context_and_hides_provider_failures():
+    from adult_testing.console import conversation
+    from adult_testing.gemini_text import ProviderError
+    turns_seen, output = [], []
+    class Provider:
+        async def stream(self, turns):
+            turns_seen.append(list(turns))
+            if len(turns_seen) == 2:
+                raise ProviderError('sensitive provider detail')
+            yield 'reply'
+    inputs = iter(['hello', 'second', 'third', '/quit'])
+    asyncio.run(conversation(Provider(), lambda _: next(inputs), output.append, language='en'))
+    assert turns_seen[0] == [('user', 'hello')]
+    assert turns_seen[1] == [('user', 'hello'), ('model', 'reply'), ('user', 'second')]
+    assert turns_seen[2] == [('user', 'hello'), ('model', 'reply'), ('user', 'third')]
+    assert 'sensitive provider detail' not in ''.join(output)
+    assert 'unavailable' in ''.join(output).lower()

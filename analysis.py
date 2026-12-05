@@ -40,6 +40,6 @@ def summarize_history(history):
     return {'status':'ready', 'current_week_daily_average':round(current, 1),
             'previous_week_daily_average':round(previous, 1),
             'weekly_change_percent':round(change, 1) if change is not None else None,
-            'indicator':indicator, 'model':model,
+            'indicator':indicator, 'rule_indicator':trend_level, 'model':model,
             'guidance':'Consider a supportive conversation about digital routines.',
             'limitations':'Usage indicators are not proof of harm and do not measure context or content.'}

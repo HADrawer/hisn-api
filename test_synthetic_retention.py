@@ -38,5 +38,22 @@ def test_expired_fictional_activity_is_deleted_and_cannot_be_replayed(monkeypatc
         row.received_at = None
         session.commit()
     assert [row['minutes'] for row in client.get('/api/v1/family/usage', headers=parent).json()] == [84]
+    monkeypatch.setenv('VERCEL_ENV', 'preview')
+    monkeypatch.setenv('HISN_SYNTHETIC_PREVIEW', '1')
+    monkeypatch.setenv('HISN_PREVIEW_CLEANUP_TOKEN', 'x' * 40)
+    path = '/api/v1/internal/retention'
+    assert client.post(path).status_code == 401
+    assert client.post(path, headers={'Authorization':'Bearer wrong'}).status_code == 401
+    scheduler = {'Authorization':'Bearer ' + 'x' * 40}
+    assert client.post(path, headers=scheduler).json()['unknown_timestamp_count'] == 1
+    with Session(engine) as session:
+        row = session.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == device['device_id']))
+        row.received_at = int(time.time()) - 2 * 86400
+        session.commit()
+    assert client.post(path, headers=scheduler).json()['deleted'] == 1
+    assert client.post(path, headers=scheduler).json()['deleted'] == 0
+    assert client.post('/api/v1/usage/batches', headers=headers, json=legacy).status_code == 409
+    monkeypatch.setenv('VERCEL_ENV', 'production')
+    assert client.post(path, headers=scheduler).status_code == 404
     monkeypatch.setenv('HISN_SYNTHETIC_RETENTION_DAYS', '0')
     assert client.get('/api/v1/family/usage', headers=parent).status_code == 503

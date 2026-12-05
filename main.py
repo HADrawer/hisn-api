@@ -623,12 +623,40 @@ def cleanup_parent_fixtures(s: Session, parent_id: str):
     if changed:
         s.commit()
 
+
+@app.post('/api/v1/internal/retention')
+def preview_retention_cleanup(authorization: str = Header(default=''), s: Session = Depends(db)):
+    # Preview only. Vercel Cron executes on production deployments; no job is
+    # registered here and a separately authorized Preview scheduler is needed.
+    if os.getenv('VERCEL_ENV') != 'preview' or os.getenv('HISN_SYNTHETIC_PREVIEW') != '1':
+        raise HTTPException(404, 'Not found')
+    synthetic_cloud_only()
+    token = os.getenv('HISN_PREVIEW_CLEANUP_TOKEN', '')
+    if len(token) < 32 or not secrets.compare_digest(authorization, 'Bearer ' + token):
+        raise HTTPException(401, 'Unauthorized')
+    now = int(time.time())
+    cutoff = now - fictional_retention_days() * 86400
+    candidates = s.execute(select(SyntheticDevice.relationship_id, SyntheticDevice.id)
+        .join(SyntheticBatch, SyntheticBatch.device_id == SyntheticDevice.id)
+        .where(SyntheticBatch.received_at.is_not(None), SyntheticBatch.received_at <= cutoff)
+        .distinct().order_by(SyntheticDevice.relationship_id, SyntheticDevice.id).limit(200)).all()
+    deleted = 0
+    for relation_id, device_id in candidates:
+        relation = s.scalar(select(SyntheticRelationship).where(SyntheticRelationship.id == relation_id).with_for_update())
+        device = s.scalar(select(SyntheticDevice).where(SyntheticDevice.id == device_id).with_for_update())
+        if relation and device and device.relationship_id == relation.id:
+            deleted += expire_device_fixtures(s, device, now)
+    unknown = s.scalar(select(func.count()).select_from(SyntheticBatch).where(SyntheticBatch.received_at.is_(None))) or 0
+    s.commit()
+    return {'deleted':deleted, 'unknown_timestamp_count':unknown,
+            'batch_limit':200, 'synthetic':True}
+
 @app.post('/api/v1/usage/batches', dependencies=[Depends(persistent_limit('sync', 240))])
 def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device), s: Session = Depends(db)):
     # Never accept arbitrary child/device records through the fictional-consent
     # prototype. A real ingestion path requires a separately verified gate.
-    fixtures = {'synthetic-batch-1': ('2020-01-01', 42), 'synthetic-batch-2': ('2020-01-02', 84)}
-    if fixtures.get(data.batch_id) != (data.day.isoformat(), data.minutes):
+    from synthetic_fixtures import fixture_for_batch
+    if fixture_for_batch(data.batch_id) != (data.day, data.minutes):
         raise HTTPException(422, 'Only fixed synthetic fixtures are accepted')
     checked_device, checked_relation, checked_session = identity
     # The identity-map object may be refreshed by the locking query below.
@@ -711,7 +739,7 @@ def synthetic_analysis(relationship_id: str, identity = Depends(cloud_current), 
     rows = s.execute(select(SyntheticBatch.day, func.sum(SyntheticBatch.minutes))
         .join(SyntheticDevice, SyntheticDevice.id == SyntheticBatch.device_id)
         .where(SyntheticDevice.relationship_id == relation.id, SyntheticDevice.revoked.is_(False))
-        .group_by(SyntheticBatch.day).order_by(SyntheticBatch.day.desc()).limit(30)).all()
+        .group_by(SyntheticBatch.day).order_by(SyntheticBatch.day.desc()).limit(60)).all()
     from analysis import summarize_history
     result = summarize_history([(date.fromisoformat(day), minutes) for day, minutes in rows])
     return {**result, 'synthetic':True, 'data_source':'fictional_fixtures'}

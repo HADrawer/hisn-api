@@ -146,3 +146,28 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
         assert revoked.value.status_code == 403
     assert api.post('/api/v1/auth/logout', headers=child).status_code == 200
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+
+
+def test_sixty_day_synthetic_history_on_postgres(api):
+    from synthetic_fixtures import history_fixture
+    def login(role):
+        suffix = uuid.uuid4().hex
+        data = {'email':f'{role}-{suffix}@example.com', 'password':f'test-{suffix}', 'role':role}
+        assert api.post('/api/v1/auth/register', json=data).status_code == 201
+        return {'Authorization':'Bearer ' + api.post('/api/v1/auth/login', json=data).json()['access_token']}
+    parent, child, stranger = login('parent'), login('child'), login('parent')
+    invitation = api.post('/api/v1/pairing/invitations', headers=parent).json()
+    assert api.post('/api/v1/pairing/redeem', headers=child, json={'token':invitation['token']}).status_code == 200
+    assert api.post(f"/api/v1/pairing/{invitation['invitation_id']}/approve", headers=parent).status_code == 200
+    rel = api.get('/api/v1/family/children', headers=parent).json()[0]['relationship_id']
+    device = api.post('/api/v1/devices/register', headers=child, json={'relationship_id':rel}).json()
+    assert api.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
+    headers = {'Authorization':'Bearer ' + device['credential'], 'X-Cloud-Authorization':child['Authorization']}
+    for index in range(60):
+        row = history_fixture(index)
+        batch = {'batch_id':row['batch_id'], 'day':row['day'].isoformat(), 'minutes':row['minutes']}
+        assert api.post('/api/v1/usage/batches', headers=headers, json=batch).status_code == 200
+    assert api.post('/api/v1/usage/batches', headers=headers, json=batch).status_code == 200
+    result = api.get(f'/api/v1/family/children/{rel}/analysis', headers=parent)
+    assert result.status_code == 200 and result.json()['model']['observed_minutes'] == 360
+    assert api.get(f'/api/v1/family/children/{rel}/analysis', headers=stranger).status_code == 404
