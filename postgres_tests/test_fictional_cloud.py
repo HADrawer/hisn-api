@@ -46,7 +46,7 @@ def api():
             revision = connection.execute(text('SELECT version_num FROM alembic_version')).scalar_one()
     except Exception:
         pytest.fail('Could not verify the migrated Preview schema', pytrace=False)
-    if revision != '0005':
+    if revision != '0006':
         pytest.fail('Unexpected migration revision; do not run synthetic integration tests')
     with TestClient(app) as client:
         yield client

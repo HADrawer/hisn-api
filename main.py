@@ -94,6 +94,25 @@ class SyntheticBatch(Base):
     day: Mapped[str] = mapped_column(String(10))
     minutes: Mapped[int] = mapped_column(Integer)
 
+class GuardianAuthorization(Base):
+    """Verification request only; pairing never grants verified status."""
+    __tablename__ = 'guardian_authorizations'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    relationship_id: Mapped[str] = mapped_column(ForeignKey('synthetic_relationships.id', ondelete='CASCADE'), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(16), default='pending')
+    requested_at: Mapped[int] = mapped_column(BigInteger)
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    updated_at: Mapped[int] = mapped_column(BigInteger)
+
+class MonitoringConsent(Base):
+    __tablename__ = 'monitoring_consents'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    relationship_id: Mapped[str] = mapped_column(ForeignKey('synthetic_relationships.id', ondelete='CASCADE'), index=True)
+    policy_version: Mapped[str] = mapped_column(String(32))
+    event: Mapped[str] = mapped_column(String(16))
+    actor_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'))
+    occurred_at: Mapped[int] = mapped_column(BigInteger)
+
 def validate_runtime_configuration():
     if os.getenv('FIRASAH_ENV') == 'production':
         if not DATABASE_URL.startswith(('postgresql://', 'postgresql+psycopg://')):
@@ -545,3 +564,127 @@ def synthetic_revoke(relationship_id: str, identity = Depends(cloud_current), s:
     relation.revoked = True
     s.commit()
     return {'revoked':True, 'synthetic':True}
+
+
+def guardian_relationship(s: Session, relationship_id: str, user: CloudUser):
+    relation = s.scalar(select(SyntheticRelationship).where(
+        SyntheticRelationship.id == relationship_id,
+        SyntheticRelationship.revoked.is_(False),
+        (SyntheticRelationship.parent_id == user.id) | (SyntheticRelationship.child_id == user.id)))
+    if not relation:
+        raise HTTPException(404, 'Relationship unavailable')
+    return relation
+
+
+def guardian_view(authorization):
+    status = authorization.status
+    if status in ('pending', 'verified') and authorization.expires_at <= int(time.time()):
+        status = 'expired'
+    return {'status':status, 'requested_at':authorization.requested_at,
+            'expires_at':authorization.expires_at, 'updated_at':authorization.updated_at,
+            'verification_available':False, 'synthetic':True}
+
+
+@app.post('/api/v1/guardian/{relationship_id}/requests', status_code=201)
+def guardian_request(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    relation = guardian_relationship(s, relationship_id, parent)
+    if relation.parent_id != parent.id:
+        raise HTTPException(404, 'Relationship unavailable')
+    existing = s.scalar(select(GuardianAuthorization).where(GuardianAuthorization.relationship_id == relation.id).with_for_update())
+    if existing:
+        raise HTTPException(409, 'Authorization request already exists')
+    now = int(time.time())
+    record = GuardianAuthorization(id=str(uuid.uuid4()), relationship_id=relation.id,
+                                   status='pending', requested_at=now, updated_at=now,
+                                   expires_at=now + 30 * 86400)
+    s.add(record)
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409, 'Authorization request already exists') from None
+    return guardian_view(record)
+
+
+@app.get('/api/v1/guardian/{relationship_id}')
+def guardian_status(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    user, _ = identity
+    guardian_relationship(s, relationship_id, user)
+    record = s.scalar(select(GuardianAuthorization).where(GuardianAuthorization.relationship_id == relationship_id))
+    if not record:
+        raise HTTPException(404, 'Authorization request unavailable')
+    return guardian_view(record)
+
+
+@app.delete('/api/v1/guardian/{relationship_id}')
+def guardian_withdraw(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    user, _ = identity
+    guardian_relationship(s, relationship_id, user)
+    record = s.scalar(select(GuardianAuthorization).where(GuardianAuthorization.relationship_id == relationship_id).with_for_update())
+    if not record:
+        raise HTTPException(404, 'Authorization request unavailable')
+    record.status = 'revoked'
+    record.updated_at = int(time.time())
+    s.commit()
+    return guardian_view(record)
+
+
+class ConsentApproval(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    policy_version: str = Field(min_length=1, max_length=32)
+    daily_usage: Literal[True]
+
+
+def consent_view(s: Session, relationship_id: str):
+    record = s.scalar(select(MonitoringConsent).where(MonitoringConsent.relationship_id == relationship_id).order_by(MonitoringConsent.id.desc()).limit(1))
+    policy = os.getenv('HISN_MONITORING_POLICY_VERSION', '1')
+    guardian = s.scalar(select(GuardianAuthorization).where(GuardianAuthorization.relationship_id == relationship_id))
+    if not record:
+        status = 'not_approved'
+    elif record.event == 'withdrawn':
+        status = 'withdrawn'
+    elif not guardian or guardian.status != 'verified' or guardian.expires_at <= int(time.time()):
+        status = 'guardian_unverified'
+    elif record.policy_version != policy:
+        status = 'reconsent_required'
+    else:
+        status = 'active'
+    return {'status': status, 'policy_version': policy,
+            'recorded_policy_version': record.policy_version if record else None,
+            'recorded_at': record.occurred_at if record else None,
+            'real_upload_enabled': False, 'synthetic': True}
+
+
+@app.post('/api/v1/real-monitoring/{relationship_id}/consent', status_code=201)
+def real_monitoring_consent(relationship_id: str, data: ConsentApproval, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    relation = guardian_relationship(s, relationship_id, parent)
+    if relation.parent_id != parent.id:
+        raise HTTPException(404, 'Relationship unavailable')
+    guardian = s.scalar(select(GuardianAuthorization).where(GuardianAuthorization.relationship_id == relationship_id).with_for_update())
+    if not guardian or guardian.status != 'verified' or guardian.expires_at <= int(time.time()):
+        raise HTTPException(403, 'Verified guardian required')
+    if data.policy_version != os.getenv('HISN_MONITORING_POLICY_VERSION', '1'):
+        raise HTTPException(409, 'Monitoring policy changed')
+    s.add(MonitoringConsent(relationship_id=relationship_id, policy_version=data.policy_version,
+                            event='approved', actor_id=parent.id, occurred_at=int(time.time())))
+    s.commit()
+    return consent_view(s, relationship_id)
+
+
+@app.get('/api/v1/real-monitoring/{relationship_id}/consent')
+def real_monitoring_consent_status(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    user, _ = identity
+    guardian_relationship(s, relationship_id, user)
+    return consent_view(s, relationship_id)
+
+
+@app.delete('/api/v1/real-monitoring/{relationship_id}/consent')
+def real_monitoring_consent_withdraw(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    user, _ = identity
+    guardian_relationship(s, relationship_id, user)
+    s.add(MonitoringConsent(relationship_id=relationship_id, policy_version=os.getenv('HISN_MONITORING_POLICY_VERSION', '1'),
+                            event='withdrawn', actor_id=user.id, occurred_at=int(time.time())))
+    s.commit()
+    return consent_view(s, relationship_id)
