@@ -1,5 +1,7 @@
 import os
 import hashlib
+import hmac
+import ipaddress
 import secrets
 import time
 import uuid
@@ -7,11 +9,11 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 import jwt
-from fastapi import FastAPI, Depends, HTTPException, Header, Cookie, Response
+from fastapi import FastAPI, Depends, HTTPException, Header, Cookie, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from pwdlib import PasswordHash
-from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, select, update, delete
+from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, select, update, delete, text, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 
@@ -93,6 +95,14 @@ class SyntheticBatch(Base):
     batch_id: Mapped[str] = mapped_column(String(64))
     day: Mapped[str] = mapped_column(String(10))
     minutes: Mapped[int] = mapped_column(Integer)
+    received_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+class SyntheticDeletedBatch(Base):
+    __tablename__ = 'synthetic_deleted_batches'
+    __table_args__ = (UniqueConstraint('device_id', 'batch_id', name='uq_synthetic_deleted_device_batch'),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey('synthetic_devices.id', ondelete='CASCADE'), index=True)
+    batch_id: Mapped[str] = mapped_column(String(64))
 
 class GuardianAuthorization(Base):
     """Verification request only; pairing never grants verified status."""
@@ -120,6 +130,12 @@ class PrivacyAuditEvent(Base):
     event: Mapped[str] = mapped_column(String(32))
     occurred_at: Mapped[int] = mapped_column(BigInteger)
 
+class ApiRateLimit(Base):
+    __tablename__ = 'api_rate_limits'
+    bucket_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[int] = mapped_column(BigInteger, index=True)
+
 def validate_runtime_configuration():
     if os.getenv('FIRASAH_ENV') == 'production':
         if not DATABASE_URL.startswith(('postgresql://', 'postgresql+psycopg://')):
@@ -137,6 +153,43 @@ async def lifespan(_app):
 app = FastAPI(title='Firasah API', lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv('FRONTEND_ORIGIN','http://localhost:3000').split(','), allow_methods=['GET','POST','PATCH','DELETE'], allow_headers=['Authorization','Content-Type'], allow_credentials=True)
 hasher = PasswordHash.recommended()
+
+def consume_rate_limit(database, scope: str, client: str, maximum: int, period: int, *, now=None):
+    """Atomic fixed window; the database stores only a keyed pseudonym."""
+    now = int(time.time()) if now is None else int(now)
+    if not SECRET or maximum < 1 or period < 1:
+        raise ValueError('Invalid limiter configuration')
+    window = now // period
+    material = f'{scope}\0{client}\0{window}'.encode()
+    key = hmac.new(SECRET.encode(), material, hashlib.sha256).hexdigest()
+    query = text('''INSERT INTO api_rate_limits (bucket_key, attempts, expires_at)
+        VALUES (:key, 1, :expires)
+        ON CONFLICT (bucket_key) DO UPDATE SET attempts = api_rate_limits.attempts + 1
+        WHERE api_rate_limits.attempts < :maximum RETURNING attempts''')
+    with database.begin() as connection:
+        result = connection.execute(query, {'key':key, 'expires':(window + 1) * period, 'maximum':maximum}).scalar_one_or_none()
+        if secrets.randbelow(100) == 0:
+            connection.execute(delete(ApiRateLimit).where(ApiRateLimit.expires_at < now - 60))
+    return result is not None
+
+
+def persistent_limit(scope: str, maximum: int):
+    def check(request: Request):
+        if os.getenv('VERCEL') == '1':
+            forwarded = request.headers.get('x-vercel-forwarded-for', '')
+            try:
+                client = str(ipaddress.ip_address(forwarded.strip()))
+            except ValueError:
+                raise HTTPException(503, 'Service temporarily unavailable') from None
+        else:
+            client = request.client.host if request.client else 'unknown'
+        try:
+            allowed = consume_rate_limit(engine, scope, client, maximum, 60)
+        except Exception:
+            raise HTTPException(503, 'Service temporarily unavailable') from None
+        if not allowed:
+            raise HTTPException(429, 'Too many requests', headers={'Retry-After':'60'})
+    return check
 def db():
     with Session(engine) as s: yield s
 class Credentials(BaseModel):
@@ -284,7 +337,7 @@ def cloud_current(authorization: str = Header(default=''), s: Session = Depends(
     except (ValueError, KeyError, jwt.PyJWTError):
         raise HTTPException(401, 'Invalid or expired session')
 
-@app.post('/api/v1/auth/register', status_code=201)
+@app.post('/api/v1/auth/register', status_code=201, dependencies=[Depends(persistent_limit('register', 120))])
 def cloud_register(data: CloudCredentials, s: Session = Depends(db)):
     synthetic_cloud_only()
     email = str(data.email).strip().lower()
@@ -298,7 +351,7 @@ def cloud_register(data: CloudCredentials, s: Session = Depends(db)):
         raise HTTPException(409, 'Account unavailable')
     return {'message':'Synthetic account created', 'synthetic':True}
 
-@app.post('/api/v1/auth/login')
+@app.post('/api/v1/auth/login', dependencies=[Depends(persistent_limit('login', 120))])
 def cloud_login(data: CloudCredentials, s: Session = Depends(db)):
     synthetic_cloud_only()
     user = s.scalar(select(CloudUser).where(CloudUser.email == str(data.email).strip().lower()))
@@ -310,7 +363,7 @@ def cloud_login(data: CloudCredentials, s: Session = Depends(db)):
     s.commit()
     return {'access_token':_cloud_access(user, session_id), 'refresh_token':refresh, 'token_type':'bearer', 'synthetic':True}
 
-@app.post('/api/v1/auth/refresh')
+@app.post('/api/v1/auth/refresh', dependencies=[Depends(persistent_limit('refresh', 120))])
 def cloud_refresh(data: RefreshRequest, s: Session = Depends(db)):
     synthetic_cloud_only()
     old = data.refresh_token
@@ -349,7 +402,7 @@ def cloud_role(identity, role):
     if user.role != role: raise HTTPException(403, 'Role not permitted')
     return user
 
-@app.post('/api/v1/pairing/invitations', status_code=201)
+@app.post('/api/v1/pairing/invitations', status_code=201, dependencies=[Depends(persistent_limit('pairing', 120))])
 def synthetic_invite(identity = Depends(cloud_current), s: Session = Depends(db)):
     parent = cloud_role(identity, 'parent')
     token = secrets.token_urlsafe(32)
@@ -359,7 +412,7 @@ def synthetic_invite(identity = Depends(cloud_current), s: Session = Depends(db)
     s.commit()
     return {'invitation_id':invitation.id, 'token':token, 'expires_at':invitation.expires_at, 'synthetic':True}
 
-@app.post('/api/v1/pairing/redeem')
+@app.post('/api/v1/pairing/redeem', dependencies=[Depends(persistent_limit('pairing', 120))])
 def synthetic_redeem(data: PairToken, identity = Depends(cloud_current), s: Session = Depends(db)):
     child = cloud_role(identity, 'child')
     token_hash = _refresh_hash(data.token)
@@ -373,7 +426,7 @@ def synthetic_redeem(data: PairToken, identity = Depends(cloud_current), s: Sess
     s.commit()
     return {'invitation_id':invitation.id, 'status':'pending', 'synthetic':True}
 
-@app.post('/api/v1/pairing/preview')
+@app.post('/api/v1/pairing/preview', dependencies=[Depends(persistent_limit('pairing', 120))])
 def synthetic_preview(data: PairToken, identity = Depends(cloud_current), s: Session = Depends(db)):
     cloud_role(identity, 'child')
     invitation = s.scalar(select(SyntheticInvitation).where(SyntheticInvitation.token_hash == _refresh_hash(data.token), SyntheticInvitation.status == 'open', SyntheticInvitation.expires_at > int(time.time())))
@@ -389,7 +442,7 @@ def synthetic_invitation_status(invitation_id: str, identity = Depends(cloud_cur
     child = s.get(CloudUser, invitation.child_id) if invitation.child_id else None
     return {'status':invitation.status, 'child_email':child.email if child else None, 'expires_at':invitation.expires_at, 'synthetic':True}
 
-@app.post('/api/v1/pairing/{invitation_id}/approve')
+@app.post('/api/v1/pairing/{invitation_id}/approve', dependencies=[Depends(persistent_limit('pairing', 120))])
 def synthetic_approve(invitation_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
     parent = cloud_role(identity, 'parent')
     invitation = s.scalar(select(SyntheticInvitation).where(SyntheticInvitation.id == invitation_id, SyntheticInvitation.parent_id == parent.id))
@@ -496,6 +549,7 @@ def synthetic_remove_device(device_id: str, identity = Depends(cloud_current), s
         device.expires_at = 0
         device.last_synced_at = None
         s.execute(delete(SyntheticBatch).where(SyntheticBatch.device_id == device.id))
+        s.execute(delete(SyntheticDeletedBatch).where(SyntheticDeletedBatch.device_id == device.id))
         s.add(PrivacyAuditEvent(id=str(uuid.uuid4()), relationship_id=relation.id,
                                 event='device_removed', occurred_at=int(time.time())))
         s.commit()
@@ -529,7 +583,47 @@ def synthetic_device(authorization: str = Header(default=''), x_cloud_authorizat
         raise HTTPException(401, 'Device credential expired')
     return device, relation, session
 
-@app.post('/api/v1/usage/batches')
+
+def fictional_retention_days():
+    try:
+        days = int(os.getenv('HISN_SYNTHETIC_RETENTION_DAYS', '90'))
+        if not 1 <= days <= 3650:
+            raise ValueError()
+        return days
+    except ValueError:
+        raise HTTPException(503, 'Retention configuration unavailable') from None
+
+
+def expire_device_fixtures(s: Session, device: SyntheticDevice, now: int):
+    cutoff = now - fictional_retention_days() * 86400
+    rows = list(s.scalars(select(SyntheticBatch).where(
+        SyntheticBatch.device_id == device.id,
+        SyntheticBatch.received_at.is_not(None), SyntheticBatch.received_at <= cutoff)))
+    for row in rows:
+        s.add(SyntheticDeletedBatch(id=str(uuid.uuid4()), device_id=device.id, batch_id=row.batch_id))
+        s.delete(row)
+    if rows:
+        s.add(PrivacyAuditEvent(id=str(uuid.uuid4()), relationship_id=device.relationship_id,
+                                event='activity_expired', occurred_at=now))
+    return len(rows)
+
+
+def cleanup_parent_fixtures(s: Session, parent_id: str):
+    # Called on access, not a guarantee of scheduled deletion. Locks follow the
+    # same relationship -> device order as ingestion and device removal.
+    relations = list(s.scalars(select(SyntheticRelationship).where(
+        SyntheticRelationship.parent_id == parent_id,
+        SyntheticRelationship.revoked.is_(False)).order_by(SyntheticRelationship.id).with_for_update()))
+    changed = 0
+    for relation in relations:
+        devices = list(s.scalars(select(SyntheticDevice).where(
+            SyntheticDevice.relationship_id == relation.id).order_by(SyntheticDevice.id).with_for_update()))
+        for device in devices:
+            changed += expire_device_fixtures(s, device, int(time.time()))
+    if changed:
+        s.commit()
+
+@app.post('/api/v1/usage/batches', dependencies=[Depends(persistent_limit('sync', 240))])
 def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device), s: Session = Depends(db)):
     # Never accept arbitrary child/device records through the fictional-consent
     # prototype. A real ingestion path requires a separately verified gate.
@@ -562,13 +656,22 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
         raise HTTPException(401, 'Invalid device credential')
     if device.expires_at <= int(time.time()):
         raise HTTPException(401, 'Device credential expired')
+    expired = expire_device_fixtures(s, device, int(time.time()))
+    if expired:
+        s.flush()
+    tombstone = s.scalar(select(SyntheticDeletedBatch).where(
+        SyntheticDeletedBatch.device_id == device.id, SyntheticDeletedBatch.batch_id == data.batch_id))
+    if tombstone:
+        if expired:
+            s.commit()
+        raise HTTPException(409, 'Batch no longer available')
     existing = s.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == device.id, SyntheticBatch.batch_id == data.batch_id))
     if existing:
         if existing.day != data.day.isoformat() or existing.minutes != data.minutes: raise HTTPException(409, 'Batch identifier already used')
         device.last_synced_at = datetime.now(timezone.utc)
         s.commit()
         return {'acknowledged':data.batch_id, 'synthetic':True}
-    s.add(SyntheticBatch(id=str(uuid.uuid4()), device_id=device.id, batch_id=data.batch_id, day=data.day.isoformat(), minutes=data.minutes))
+    s.add(SyntheticBatch(id=str(uuid.uuid4()), device_id=device.id, batch_id=data.batch_id, day=data.day.isoformat(), minutes=data.minutes, received_at=int(time.time())))
     device.last_synced_at = datetime.now(timezone.utc)
     try:
         s.commit()
@@ -590,8 +693,28 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
 @app.get('/api/v1/family/usage')
 def synthetic_usage(identity = Depends(cloud_current), s: Session = Depends(db)):
     parent = cloud_role(identity, 'parent')
+    cleanup_parent_fixtures(s, parent.id)
     rows = s.execute(select(SyntheticBatch, SyntheticDevice.relationship_id).join(SyntheticDevice).join(SyntheticRelationship).where(SyntheticRelationship.parent_id == parent.id, SyntheticRelationship.revoked.is_(False)).order_by(SyntheticBatch.day.desc()).limit(500))
     return [{'day':r.day, 'minutes':r.minutes, 'relationship_id':relationship_id, 'synthetic':True} for r, relationship_id in rows]
+
+
+@app.get('/api/v1/family/children/{relationship_id}/analysis')
+def synthetic_analysis(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    relation = s.scalar(select(SyntheticRelationship).where(
+        SyntheticRelationship.id == relationship_id,
+        SyntheticRelationship.parent_id == parent.id,
+        SyntheticRelationship.revoked.is_(False)))
+    if not relation:
+        raise HTTPException(404, 'Relationship unavailable')
+    cleanup_parent_fixtures(s, parent.id)
+    rows = s.execute(select(SyntheticBatch.day, func.sum(SyntheticBatch.minutes))
+        .join(SyntheticDevice, SyntheticDevice.id == SyntheticBatch.device_id)
+        .where(SyntheticDevice.relationship_id == relation.id, SyntheticDevice.revoked.is_(False))
+        .group_by(SyntheticBatch.day).order_by(SyntheticBatch.day.desc()).limit(30)).all()
+    from analysis import summarize_history
+    result = summarize_history([(date.fromisoformat(day), minutes) for day, minutes in rows])
+    return {**result, 'synthetic':True, 'data_source':'fictional_fixtures'}
 
 @app.delete('/api/v1/family/relationships/{relationship_id}')
 def synthetic_revoke(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
@@ -725,3 +848,46 @@ def real_monitoring_consent_withdraw(relationship_id: str, identity = Depends(cl
                             event='withdrawn', actor_id=user.id, occurred_at=int(time.time())))
     s.commit()
     return consent_view(s, relationship_id)
+
+
+class DeleteSyntheticAccount(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    password: str = Field(min_length=1, max_length=128)
+
+
+@app.delete('/api/v1/auth/account', dependencies=[Depends(persistent_limit('account-delete', 20))])
+def delete_synthetic_account(data: DeleteSyntheticAccount, identity = Depends(cloud_current), s: Session = Depends(db)):
+    user, checked_session = identity
+    if not hasher.verify(data.password, user.password_hash):
+        raise HTTPException(401, 'Invalid credentials')
+    # Lock sessions before relationship/device rows, matching the ingestion
+    # lock order. In-flight uploads must finish before deletion commits.
+    sessions = list(s.scalars(select(CloudSession).where(CloudSession.user_id == user.id)
+                              .order_by(CloudSession.id).with_for_update().execution_options(populate_existing=True)))
+    current = next((session for session in sessions if session.id == checked_session.id), None)
+    if not current or current.revoked or current.expires_at <= int(time.time()):
+        raise HTTPException(401, 'Invalid or expired session')
+    relationships = list(s.scalars(select(SyntheticRelationship).where(
+        (SyntheticRelationship.parent_id == user.id) | (SyntheticRelationship.child_id == user.id)
+    ).order_by(SyntheticRelationship.id).with_for_update()))
+    for relation in relationships:
+        devices = list(s.scalars(select(SyntheticDevice).where(
+            SyntheticDevice.relationship_id == relation.id
+        ).order_by(SyntheticDevice.id).with_for_update()))
+        ids = [device.id for device in devices]
+        if ids:
+            s.execute(delete(SyntheticBatch).where(SyntheticBatch.device_id.in_(ids)))
+            s.execute(delete(SyntheticDeletedBatch).where(SyntheticDeletedBatch.device_id.in_(ids)))
+            s.execute(delete(SyntheticDevice).where(SyntheticDevice.id.in_(ids)))
+        s.execute(delete(MonitoringConsent).where(MonitoringConsent.relationship_id == relation.id))
+        s.execute(delete(GuardianAuthorization).where(GuardianAuthorization.relationship_id == relation.id))
+        s.execute(delete(PrivacyAuditEvent).where(PrivacyAuditEvent.relationship_id == relation.id))
+        s.execute(delete(SyntheticRelationship).where(SyntheticRelationship.id == relation.id))
+        s.execute(delete(SyntheticInvitation).where(SyntheticInvitation.id == relation.invitation_id))
+    s.execute(delete(MonitoringConsent).where(MonitoringConsent.actor_id == user.id))
+    s.execute(delete(SyntheticInvitation).where(
+        (SyntheticInvitation.parent_id == user.id) | (SyntheticInvitation.child_id == user.id)))
+    s.execute(delete(CloudSession).where(CloudSession.user_id == user.id))
+    s.execute(delete(CloudUser).where(CloudUser.id == user.id))
+    s.commit()
+    return {'deleted': True, 'synthetic': True}

@@ -16,8 +16,10 @@ def test_guardian_migration_upgrades_fresh_database(tmp_path):
         assert 'guardian_authorizations' in tables
         assert 'monitoring_consents' in tables
         assert 'privacy_audit_events' in tables
+        assert 'api_rate_limits' in tables
+        assert 'synthetic_deleted_batches' in tables
         with engine.connect() as connection:
-            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0007'
+            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0009'
     finally:
         engine.dispose()
 
@@ -29,3 +31,5 @@ def test_migrations_render_postgresql_sql_without_connecting():
     assert 'CREATE TABLE guardian_authorizations' in result.stdout
     assert 'CREATE TABLE monitoring_consents' in result.stdout
     assert 'CREATE TABLE privacy_audit_events' in result.stdout
+    assert 'CREATE TABLE api_rate_limits' in result.stdout
+    assert 'CREATE TABLE synthetic_deleted_batches' in result.stdout

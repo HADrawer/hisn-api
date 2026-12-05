@@ -11,7 +11,7 @@ def test_deleted_device_cannot_restore_old_queued_fixture(monkeypatch):
         data = {'email': f'{role}-{suffix}@example.com', 'password':f'test-{suffix}', 'role':role}
         assert client.post('/api/v1/auth/register', json=data).status_code == 201
         return {'Authorization':'Bearer ' + client.post('/api/v1/auth/login', json=data).json()['access_token']}
-    parent, child, stranger = login('parent'), login('child'), login('child')
+    parent, child, stranger, other_parent = login('parent'), login('child'), login('child'), login('parent')
     invite = client.post('/api/v1/pairing/invitations', headers=parent).json()
     assert client.post('/api/v1/pairing/redeem', headers=child, json={'token':invite['token']}).status_code == 200
     assert client.post(f"/api/v1/pairing/{invite['invitation_id']}/approve", headers=parent).status_code == 200
@@ -21,6 +21,12 @@ def test_deleted_device_cannot_restore_old_queued_fixture(monkeypatch):
     batch = {'batch_id':'synthetic-batch-1', 'day':'2020-01-01', 'minutes':42}
     assert client.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
     assert client.post('/api/v1/usage/batches', headers=headers, json=batch).status_code == 200
+    summary = client.get(f'/api/v1/family/children/{rel}/analysis', headers=parent)
+    assert summary.status_code == 200
+    assert summary.json()['status'] == 'insufficient_data'
+    assert summary.json()['synthetic'] is True
+    assert client.get(f'/api/v1/family/children/{rel}/analysis', headers=stranger).status_code == 403
+    assert client.get(f'/api/v1/family/children/{rel}/analysis', headers=other_parent).status_code == 404
     path = '/api/v1/devices/' + device['device_id']
     assert client.delete(path, headers=stranger).status_code == 404
     assert client.delete(path, headers=child).status_code == 200
