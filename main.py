@@ -223,10 +223,19 @@ def synthetic_cloud_only():
     if not SECRET:
         raise HTTPException(503, 'Cloud mode is not configured')
 
+def synthetic_access_ttl() -> int:
+    if os.getenv('VERCEL_ENV') != 'preview' or os.getenv('HISN_SYNTHETIC_PREVIEW') != '1':
+        return 900
+    try:
+        value = int(os.getenv('HISN_SYNTHETIC_ACCESS_TTL_SECONDS', '900'))
+        return value if 10 <= value <= 900 else 900
+    except ValueError:
+        return 900
+
 def _cloud_access(user: CloudUser, session_id: str) -> str:
     now = int(time.time())
     return jwt.encode({'sub':user.id, 'sid':session_id, 'kind':'cloud_access',
-                       'aud':'firasah-cloud-synthetic', 'iat':now, 'exp':now+900}, SECRET, algorithm='HS256')
+                       'aud':'firasah-cloud-synthetic', 'iat':now, 'exp':now+synthetic_access_ttl()}, SECRET, algorithm='HS256')
 
 def _refresh_hash(token: str) -> str:
     return hashlib.sha256(token.encode('utf-8')).hexdigest()
@@ -445,8 +454,10 @@ def synthetic_consent(data: SyntheticConsent, identity = Depends(cloud_current),
     s.commit()
     return {'daily_usage':device.daily_usage, 'synthetic':True}
 
-def synthetic_device(authorization: str = Header(default=''), s: Session = Depends(db)):
+def synthetic_device(authorization: str = Header(default=''), x_cloud_authorization: str = Header(default=''), s: Session = Depends(db)):
     synthetic_cloud_only()
+    child, session = cloud_current(authorization=x_cloud_authorization, s=s)
+    cloud_role((child, session), 'child')
     if not authorization.startswith('Bearer '): raise HTTPException(401, 'Invalid device credential')
     token = authorization[7:]
     if len(token) > 256: raise HTTPException(401, 'Invalid device credential')
@@ -454,11 +465,13 @@ def synthetic_device(authorization: str = Header(default=''), s: Session = Depen
     if not device or not secrets.compare_digest(device.credential_hash, _refresh_hash(token)):
         raise HTTPException(401, 'Invalid device credential')
     relation = s.get(SyntheticRelationship, device.relationship_id)
+    if relation and relation.child_id != child.id:
+        raise HTTPException(403, 'Device or consent unavailable')
     if not relation or relation.revoked or device.revoked or not device.daily_usage:
         raise HTTPException(403, 'Device or consent unavailable')
     if device.expires_at <= int(time.time()):
         raise HTTPException(401, 'Device credential expired')
-    return device, relation
+    return device, relation, session
 
 @app.post('/api/v1/usage/batches')
 def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device), s: Session = Depends(db)):
@@ -467,7 +480,12 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
     fixtures = {'synthetic-batch-1': ('2020-01-01', 42), 'synthetic-batch-2': ('2020-01-02', 84)}
     if fixtures.get(data.batch_id) != (data.day.isoformat(), data.minutes):
         raise HTTPException(422, 'Only fixed synthetic fixtures are accepted')
-    checked_device, checked_relation = identity
+    checked_device, checked_relation, checked_session = identity
+    session = s.scalar(select(CloudSession).where(
+        CloudSession.id == checked_session.id
+    ).with_for_update().execution_options(populate_existing=True))
+    if not session or session.revoked or session.expires_at <= int(time.time()):
+        raise HTTPException(401, 'Invalid or expired session')
     # Serialize ingestion with revocation/consent updates on PostgreSQL and
     # refresh objects already loaded during credential verification. A request
     # authorized before revocation must not write after revocation commits.

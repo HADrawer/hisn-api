@@ -84,10 +84,21 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
     assert api.post(f"/api/v1/pairing/{invite['invitation_id']}/approve", headers=parent).status_code == 200
     relationship = api.get('/api/v1/family/children', headers=parent).json()[0]['relationship_id']
     device = api.post('/api/v1/devices/register', headers=child, json={'relationship_id':relationship}).json()
-    device_headers = {'Authorization':'Bearer ' + device['credential']}
+    device_headers = {'Authorization':'Bearer ' + device['credential'], 'X-Cloud-Authorization':child['Authorization']}
     batch = {'batch_id':'synthetic-batch-1', 'day':'2020-01-01', 'minutes':42}
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     assert api.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
+    import time
+    from main import cloud_current, CloudSession
+    with Session(engine) as session:
+        _, active_session = cloud_current(authorization=child['Authorization'], s=session)
+        child_session_id = active_session.id
+        active_session.expires_at = 1
+        session.commit()
+    assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+    with Session(engine) as session:
+        session.get(CloudSession, child_session_id).expires_at = int(time.time()) + 3600
+        session.commit()
     from main import SyntheticDevice
     with Session(engine) as session:
         session.get(SyntheticDevice, device['device_id']).expires_at = 1
@@ -97,22 +108,25 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
     renewed = api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child)
     assert renewed.status_code == 200
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
-    device_headers = {'Authorization':'Bearer ' + renewed.json()['credential']}
+    device_headers = {'Authorization':'Bearer ' + renewed.json()['credential'], 'X-Cloud-Authorization':child['Authorization']}
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _: api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code, range(2)))
     assert results == [200, 200]
     assert [record['minutes'] for record in api.get('/api/v1/family/usage', headers=parent).json()] == [42]
     assert api.get('/api/v1/family/usage', headers=stranger).json() == []
     from fastapi import HTTPException
-    from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest
+    from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest, cloud_current
     with Session(engine) as session:
         stale_device = session.get(SyntheticDevice, device['device_id'])
         stale_relationship = session.get(SyntheticRelationship, relationship)
+        _, stale_cloud_session = cloud_current(authorization=child['Authorization'], s=session)
         session.expunge_all()
     assert api.delete(f'/api/v1/family/relationships/{relationship}', headers=parent).status_code == 200
     assert api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child).status_code == 404
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     with Session(engine) as session:
         with pytest.raises(HTTPException) as revoked:
-            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relationship), session)
+            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relationship, stale_cloud_session), session)
         assert revoked.value.status_code == 403
+    assert api.post('/api/v1/auth/logout', headers=child).status_code == 200
+    assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401

@@ -35,6 +35,20 @@ def test_analysis_requires_history():
     assert result['observed_minutes'] == 300
 
 
+def test_short_token_lifetime_is_preview_only(monkeypatch):
+    from main import synthetic_access_ttl
+    monkeypatch.setenv('HISN_SYNTHETIC_ACCESS_TTL_SECONDS', '20')
+    monkeypatch.setenv('HISN_SYNTHETIC_PREVIEW', '1')
+    monkeypatch.setenv('VERCEL_ENV', 'production')
+    assert synthetic_access_ttl() == 900
+    monkeypatch.setenv('VERCEL_ENV', 'preview')
+    assert synthetic_access_ttl() == 20
+    monkeypatch.setenv('HISN_SYNTHETIC_ACCESS_TTL_SECONDS', '1')
+    assert synthetic_access_ttl() == 900
+    monkeypatch.setenv('HISN_SYNTHETIC_PREVIEW', '0')
+    assert synthetic_access_ttl() == 900
+
+
 def test_legacy_device_upload_is_not_authorized_by_preferences_alone():
     parent = account('legacy-device@example.com')
     child = client.post('/children', headers=parent, json={'name':'Test','age':12}).json()
@@ -132,10 +146,23 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     device_response = client.post('/api/v1/devices/register', headers=child, json={'relationship_id':relationship})
     assert device_response.status_code == 201
     device = device_response.json()
-    device_headers = {'Authorization':'Bearer ' + device['credential']}
+    device_headers = {'Authorization':'Bearer ' + device['credential'], 'X-Cloud-Authorization':child['Authorization']}
     batch = {'batch_id':'synthetic-batch-1', 'day':'2020-01-01', 'minutes':42}
+    assert client.post('/api/v1/usage/batches', headers={'Authorization':device_headers['Authorization']}, json=batch).status_code == 401
+    assert client.post('/api/v1/usage/batches', headers={**device_headers, 'X-Cloud-Authorization':stranger['Authorization']}, json=batch).status_code == 403
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     assert client.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
+    import time
+    from main import cloud_current, CloudSession
+    with Session(engine) as session:
+        _, active_session = cloud_current(authorization=child['Authorization'], s=session)
+        child_session_id = active_session.id
+        active_session.expires_at = 1
+        session.commit()
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+    with Session(engine) as session:
+        session.get(CloudSession, child_session_id).expires_at = int(time.time()) + 3600
+        session.commit()
     from main import SyntheticDevice
     with Session(engine) as session:
         session.get(SyntheticDevice, device['device_id']).expires_at = 1
@@ -145,7 +172,7 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     renewal = client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child)
     assert renewal.status_code == 200
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
-    device_headers = {'Authorization':'Bearer ' + renewal.json()['credential']}
+    device_headers = {'Authorization':'Bearer ' + renewal.json()['credential'], 'X-Cloud-Authorization':child['Authorization']}
     assert client.post('/api/v1/usage/batches', headers=device_headers, json={**batch, 'minutes':43}).status_code == 422
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 200
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 200
@@ -162,17 +189,20 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     assert client.get('/api/v1/family/usage', headers=stranger).json() == []
     # Simulate a request whose credential was checked just before revocation.
     # The ingest operation must re-check authorization at the write boundary.
-    from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest
+    from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest, cloud_current
     from fastapi import HTTPException
     import pytest
     with Session(engine) as stale_session:
         stale_device = stale_session.get(SyntheticDevice, device['device_id'])
         stale_relationship = stale_session.get(SyntheticRelationship, relationship)
+        _, stale_cloud_session = cloud_current(authorization=child['Authorization'], s=stale_session)
         stale_session.expunge_all()
     assert client.delete(f'/api/v1/family/relationships/{relationship}', headers=parent).status_code == 200
     assert client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child).status_code == 404
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     with Session(engine) as write_session:
         with pytest.raises(HTTPException) as revoked:
-            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relationship), write_session)
+            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relationship, stale_cloud_session), write_session)
         assert revoked.value.status_code == 403
+    assert client.post('/api/v1/auth/logout', headers=child).status_code == 200
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
