@@ -88,6 +88,16 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
     batch = {'batch_id':'synthetic-batch-1', 'day':'2020-01-01', 'minutes':42}
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     assert api.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
+    from main import SyntheticDevice
+    with Session(engine) as session:
+        session.get(SyntheticDevice, device['device_id']).expires_at = 1
+        session.commit()
+    assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+    assert api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=stranger).status_code == 403
+    renewed = api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child)
+    assert renewed.status_code == 200
+    assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+    device_headers = {'Authorization':'Bearer ' + renewed.json()['credential']}
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _: api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code, range(2)))
     assert results == [200, 200]
@@ -100,6 +110,7 @@ def test_synthetic_pairing_sync_isolation_and_revocation(api):
         stale_relationship = session.get(SyntheticRelationship, relationship)
         session.expunge_all()
     assert api.delete(f'/api/v1/family/relationships/{relationship}', headers=parent).status_code == 200
+    assert api.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child).status_code == 404
     assert api.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     with Session(engine) as session:
         with pytest.raises(HTTPException) as revoked:

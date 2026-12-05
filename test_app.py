@@ -136,6 +136,16 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     batch = {'batch_id':'synthetic-batch-1', 'day':'2020-01-01', 'minutes':42}
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     assert client.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
+    from main import SyntheticDevice
+    with Session(engine) as session:
+        session.get(SyntheticDevice, device['device_id']).expires_at = 1
+        session.commit()
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+    assert client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=stranger).status_code == 403
+    renewal = client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child)
+    assert renewal.status_code == 200
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
+    device_headers = {'Authorization':'Bearer ' + renewal.json()['credential']}
     assert client.post('/api/v1/usage/batches', headers=device_headers, json={**batch, 'minutes':43}).status_code == 422
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 200
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 200
@@ -160,6 +170,7 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
         stale_relationship = stale_session.get(SyntheticRelationship, relationship)
         stale_session.expunge_all()
     assert client.delete(f'/api/v1/family/relationships/{relationship}', headers=parent).status_code == 200
+    assert client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child).status_code == 404
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
     with Session(engine) as write_session:
         with pytest.raises(HTTPException) as revoked:

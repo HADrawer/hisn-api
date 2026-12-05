@@ -414,6 +414,28 @@ def synthetic_register_device(data: SyntheticDeviceRequest, identity = Depends(c
     s.commit()
     return {'device_id':device_id, 'credential':credential, 'synthetic':True}
 
+@app.post('/api/v1/devices/{device_id}/renew')
+def synthetic_renew_device(device_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    child = cloud_role(identity, 'child')
+    device = s.get(SyntheticDevice, device_id)
+    if not device:
+        raise HTTPException(404, 'Device unavailable')
+    relation = s.scalar(select(SyntheticRelationship).where(
+        SyntheticRelationship.id == device.relationship_id,
+        SyntheticRelationship.child_id == child.id,
+        SyntheticRelationship.revoked.is_(False)
+    ).with_for_update().execution_options(populate_existing=True))
+    device = s.scalar(select(SyntheticDevice).where(
+        SyntheticDevice.id == device_id, SyntheticDevice.revoked.is_(False)
+    ).with_for_update().execution_options(populate_existing=True))
+    if not relation or not device or device.relationship_id != relation.id:
+        raise HTTPException(404, 'Device unavailable')
+    credential = _new_refresh(device.id)
+    device.credential_hash = _refresh_hash(credential)
+    device.expires_at = int(time.time()) + 86400
+    s.commit()
+    return {'device_id':device.id, 'credential':credential, 'synthetic':True}
+
 @app.put('/api/v1/monitoring/preferences')
 def synthetic_consent(data: SyntheticConsent, identity = Depends(cloud_current), s: Session = Depends(db)):
     child = cloud_role(identity, 'child')
@@ -432,8 +454,10 @@ def synthetic_device(authorization: str = Header(default=''), s: Session = Depen
     if not device or not secrets.compare_digest(device.credential_hash, _refresh_hash(token)):
         raise HTTPException(401, 'Invalid device credential')
     relation = s.get(SyntheticRelationship, device.relationship_id)
-    if not relation or relation.revoked or device.revoked or device.expires_at <= int(time.time()) or not device.daily_usage:
+    if not relation or relation.revoked or device.revoked or not device.daily_usage:
         raise HTTPException(403, 'Device or consent unavailable')
+    if device.expires_at <= int(time.time()):
+        raise HTTPException(401, 'Device credential expired')
     return device, relation
 
 @app.post('/api/v1/usage/batches')
@@ -454,9 +478,10 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
         SyntheticDevice.id == checked_device.id
     ).with_for_update().execution_options(populate_existing=True))
     if (not relation or relation.revoked or not device or device.revoked
-            or device.relationship_id != relation.id or not device.daily_usage
-            or device.expires_at <= int(time.time())):
+            or device.relationship_id != relation.id or not device.daily_usage):
         raise HTTPException(403, 'Device or consent unavailable')
+    if device.expires_at <= int(time.time()):
+        raise HTTPException(401, 'Device credential expired')
     existing = s.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == device.id, SyntheticBatch.batch_id == data.batch_id))
     if existing:
         if existing.day != data.day.isoformat() or existing.minutes != data.minutes: raise HTTPException(409, 'Batch identifier already used')
