@@ -167,10 +167,24 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     with Session(engine) as session:
         session.get(SyntheticDevice, device['device_id']).expires_at = 1
         session.commit()
+    # A request authenticated before credential rotation must not write after
+    # the replacement credential has committed.
+    from main import SyntheticRelationship, SyntheticUsage, synthetic_ingest
+    from fastapi import HTTPException
+    import pytest
+    with Session(engine) as snapshot:
+        stale_device = snapshot.get(SyntheticDevice, device['device_id'])
+        stale_relation = snapshot.get(SyntheticRelationship, relationship)
+        _, stale_session = cloud_current(authorization=child['Authorization'], s=snapshot)
+        snapshot.expunge_all()
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
     assert client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=stranger).status_code == 403
     renewal = client.post(f"/api/v1/devices/{device['device_id']}/renew", headers=child)
     assert renewal.status_code == 200
+    with Session(engine) as write_session:
+        with pytest.raises(HTTPException) as rotated:
+            synthetic_ingest(SyntheticUsage(**batch), (stale_device, stale_relation, stale_session), write_session)
+        assert rotated.value.status_code == 401
     assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 401
     device_headers = {'Authorization':'Bearer ' + renewal.json()['credential'], 'X-Cloud-Authorization':child['Authorization']}
     assert client.post('/api/v1/usage/batches', headers=device_headers, json={**batch, 'minutes':43}).status_code == 422
@@ -187,6 +201,12 @@ def test_synthetic_pairing_requires_roles_and_parent_approval(monkeypatch):
     assert sorted(r['minutes'] for r in records) == [42, 84]
     assert all(r['relationship_id'] == relationship for r in records)
     assert client.get('/api/v1/family/usage', headers=stranger).json() == []
+    # Withdrawal immediately blocks even previously acknowledged fixture
+    # uploads, and only the owning child can change the setting.
+    assert client.put('/api/v1/monitoring/preferences', headers=stranger, json={'device_id':device['device_id'], 'daily_usage':False}).status_code == 403
+    assert client.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':False}).status_code == 200
+    assert client.post('/api/v1/usage/batches', headers=device_headers, json=batch).status_code == 403
+    assert client.put('/api/v1/monitoring/preferences', headers=child, json={'device_id':device['device_id'], 'daily_usage':True}).status_code == 200
     # Simulate a request whose credential was checked just before revocation.
     # The ingest operation must re-check authorization at the write boundary.
     from main import SyntheticDevice, SyntheticRelationship, SyntheticUsage, synthetic_ingest, cloud_current

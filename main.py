@@ -481,6 +481,10 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
     if fixtures.get(data.batch_id) != (data.day.isoformat(), data.minutes):
         raise HTTPException(422, 'Only fixed synthetic fixtures are accepted')
     checked_device, checked_relation, checked_session = identity
+    # The identity-map object may be refreshed by the locking query below.
+    # Preserve the verified credential hash before that refresh so a renewal
+    # committed after authentication invalidates this in-flight request.
+    authenticated_credential_hash = checked_device.credential_hash
     session = s.scalar(select(CloudSession).where(
         CloudSession.id == checked_session.id
     ).with_for_update().execution_options(populate_existing=True))
@@ -498,6 +502,8 @@ def synthetic_ingest(data: SyntheticUsage, identity = Depends(synthetic_device),
     if (not relation or relation.revoked or not device or device.revoked
             or device.relationship_id != relation.id or not device.daily_usage):
         raise HTTPException(403, 'Device or consent unavailable')
+    if not secrets.compare_digest(device.credential_hash, authenticated_credential_hash):
+        raise HTTPException(401, 'Invalid device credential')
     if device.expires_at <= int(time.time()):
         raise HTTPException(401, 'Device credential expired')
     existing = s.scalar(select(SyntheticBatch).where(SyntheticBatch.device_id == device.id, SyntheticBatch.batch_id == data.batch_id))
