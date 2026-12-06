@@ -136,6 +136,26 @@ class ApiRateLimit(Base):
     attempts: Mapped[int] = mapped_column(Integer)
     expires_at: Mapped[int] = mapped_column(BigInteger, index=True)
 
+class NotificationDevice(Base):
+    __tablename__ = 'notification_devices'
+    session_id: Mapped[str] = mapped_column(ForeignKey('cloud_sessions.id', ondelete='CASCADE'), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    encrypted_token: Mapped[str] = mapped_column(String(2048))
+
+class NotificationPreference(Base):
+    __tablename__ = 'notification_preferences'
+    user_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+
+class SyntheticNotification(Base):
+    __tablename__ = 'synthetic_notifications'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    parent_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    relationship_id: Mapped[str] = mapped_column(ForeignKey('synthetic_relationships.id', ondelete='CASCADE'), index=True)
+    created_at: Mapped[int] = mapped_column(BigInteger)
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False)
+
 def validate_runtime_configuration():
     if os.getenv('FIRASAH_ENV') == 'production':
         if not DATABASE_URL.startswith(('postgresql://', 'postgresql+psycopg://')):
@@ -389,6 +409,7 @@ def cloud_me(identity = Depends(cloud_current)):
 @app.post('/api/v1/auth/logout')
 def cloud_logout(identity = Depends(cloud_current), s: Session = Depends(db)):
     _, session = identity
+    s.execute(delete(NotificationDevice).where(NotificationDevice.session_id == session.id))
     s.execute(update(CloudSession).where(CloudSession.id == session.id).values(revoked=True))
     s.commit()
     return {'message':'Signed out'}
@@ -744,11 +765,148 @@ def synthetic_analysis(relationship_id: str, identity = Depends(cloud_current), 
     result = summarize_history([(date.fromisoformat(day), minutes) for day, minutes in rows])
     return {**result, 'synthetic':True, 'data_source':'fictional_fixtures'}
 
+class NotificationTokenInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    token: str = Field(min_length=16, max_length=1024)
+
+class NotificationPreferenceInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool
+
+def notification_cipher():
+    from cryptography.fernet import Fernet
+    try:
+        return Fernet(os.environ['HISN_NOTIFICATION_ENCRYPTION_KEY'].encode('ascii'))
+    except (KeyError, ValueError, UnicodeError):
+        raise HTTPException(503, 'Notifications are not configured') from None
+
+class AdultSmokeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    language: Literal['ar', 'en']
+
+@app.get('/api/v1/dev/synthetic-analysis-evaluation', dependencies=[Depends(persistent_limit('synthetic-analysis-evaluation', 10))])
+def synthetic_analysis_evaluation(identity = Depends(cloud_current)):
+    cloud_role(identity, 'parent')
+    from multifeature_analysis import evaluate_synthetic
+    return evaluate_synthetic()
+
+@app.post('/api/v1/dev/adult-gemini-smoke', dependencies=[Depends(persistent_limit('adult-gemini-smoke', 6))])
+async def adult_gemini_smoke(data: AdultSmokeRequest, x_adult_developer_token: str = Header(default='')):
+    expected = os.getenv('HISN_ADULT_DEVELOPER_TOKEN', '')
+    if (os.getenv('VERCEL_ENV') != 'preview' or os.getenv('HISN_ADULT_GEMINI_PREVIEW') != '1'
+            or len(expected) < 32 or not hmac.compare_digest(expected.encode(), x_adult_developer_token.encode())):
+        raise HTTPException(404, 'Not found')
+    key = os.getenv('GEMINI_API_KEY', '')
+    if not key: raise HTTPException(503, 'Developer provider unavailable')
+    from adult_testing.gemini_text import AdultGeminiText, ProviderError
+    import httpx
+    prompt = ('Give one brief greeting for an adult software developer.' if data.language == 'en'
+              else 'قدم تحية قصيرة لمطور برمجيات بالغ.')
+    try:
+        async with httpx.AsyncClient() as client:
+            parts = []
+            async for chunk in AdultGeminiText(key, client).stream([('user', prompt)]):
+                parts.append(chunk)
+                if sum(map(len, parts)) > 2000:
+                    raise ProviderError('Response too long')
+        if not parts: raise ProviderError('Empty response')
+        return {'response':''.join(parts), 'adult_developer_only':True}
+    except (ProviderError, ValueError):
+        raise HTTPException(503, 'Developer provider unavailable') from None
+
+@app.put('/api/v1/notifications/device', dependencies=[Depends(persistent_limit('notification-device', 30))])
+def register_notification_device(data: NotificationTokenInput, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    session = identity[1]
+    digest = _refresh_hash(data.token)
+    existing = s.scalar(select(NotificationDevice).where(NotificationDevice.token_hash == digest))
+    if existing and existing.session_id != session.id:
+        raise HTTPException(409, 'Device unavailable')
+    encrypted = notification_cipher().encrypt(data.token.encode()).decode()
+    current = s.get(NotificationDevice, session.id)
+    if current:
+        current.token_hash, current.encrypted_token = digest, encrypted
+    else:
+        s.add(NotificationDevice(session_id=session.id, user_id=parent.id, token_hash=digest, encrypted_token=encrypted))
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409, 'Device unavailable') from None
+    return {'registered':True, 'synthetic':True}
+
+@app.delete('/api/v1/notifications/device', status_code=204)
+def remove_notification_device(identity = Depends(cloud_current), s: Session = Depends(db)):
+    cloud_role(identity, 'parent')
+    s.execute(delete(NotificationDevice).where(NotificationDevice.session_id == identity[1].id))
+    s.commit()
+    return Response(status_code=204)
+
+@app.get('/api/v1/notifications/preferences')
+def notification_preferences(identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    pref = s.get(NotificationPreference, parent.id)
+    return {'enabled':bool(pref and pref.enabled), 'synthetic':True}
+
+@app.put('/api/v1/notifications/preferences')
+def set_notification_preferences(data: NotificationPreferenceInput, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    pref = s.get(NotificationPreference, parent.id)
+    if pref: pref.enabled = data.enabled
+    else: s.add(NotificationPreference(user_id=parent.id, enabled=data.enabled))
+    s.commit()
+    return {'enabled':data.enabled, 'synthetic':True}
+
+@app.get('/api/v1/notifications')
+def notification_history(identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    rows = s.scalars(select(SyntheticNotification).join(SyntheticRelationship).where(
+        SyntheticNotification.parent_id == parent.id, SyntheticRelationship.revoked.is_(False))
+        .order_by(SyntheticNotification.created_at.desc()).limit(100))
+    return [{'id':row.id, 'relationship_id':row.relationship_id, 'created_at':row.created_at,
+             'read':row.is_read, 'synthetic':True} for row in rows]
+
+@app.post('/api/v1/notifications/{notification_id}/read')
+def mark_notification_read(notification_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    row = s.scalar(select(SyntheticNotification).join(SyntheticRelationship).where(
+        SyntheticNotification.id == notification_id, SyntheticNotification.parent_id == parent.id,
+        SyntheticRelationship.revoked.is_(False)))
+    if not row: raise HTTPException(404, 'Notification unavailable')
+    row.is_read = True
+    s.commit()
+    return {'read':True, 'synthetic':True}
+
+@app.post('/api/v1/notifications/analysis/{relationship_id}', dependencies=[Depends(persistent_limit('notification-analysis', 20))])
+def notify_fictional_analysis(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    result = synthetic_analysis(relationship_id, identity, s)
+    if result.get('status') != 'ready' or result.get('indicator') == 'low':
+        return {'created':False, 'synthetic':True}
+    row = SyntheticNotification(id=str(uuid.uuid4()), parent_id=parent.id, relationship_id=relationship_id,
+                                created_at=int(time.time()), is_read=False)
+    s.add(row)
+    s.commit()
+    # Push is optional and contains neither child identity nor activity values.
+    preference = s.get(NotificationPreference, parent.id)
+    if preference and preference.enabled:
+        from notification_sender import send_generic_notification
+        for device in s.scalars(select(NotificationDevice).join(CloudSession).where(
+                NotificationDevice.user_id == parent.id, CloudSession.revoked.is_(False),
+                CloudSession.expires_at > int(time.time()))):
+            try:
+                token = notification_cipher().decrypt(device.encrypted_token.encode()).decode()
+                send_generic_notification(token)
+            except Exception:
+                pass  # A failed push never prevents in-app history.
+    return {'created':True, 'id':row.id, 'synthetic':True}
+
 @app.delete('/api/v1/family/relationships/{relationship_id}')
 def synthetic_revoke(relationship_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
     user, _ = identity
     relation = s.scalar(select(SyntheticRelationship).where(SyntheticRelationship.id == relationship_id, (SyntheticRelationship.parent_id == user.id) | (SyntheticRelationship.child_id == user.id)))
     if not relation: raise HTTPException(404, 'Relationship not found')
+    s.execute(delete(SyntheticNotification).where(SyntheticNotification.relationship_id == relation.id))
     relation.revoked = True
     s.commit()
     return {'revoked':True, 'synthetic':True}
@@ -899,6 +1057,7 @@ def delete_synthetic_account(data: DeleteSyntheticAccount, identity = Depends(cl
         (SyntheticRelationship.parent_id == user.id) | (SyntheticRelationship.child_id == user.id)
     ).order_by(SyntheticRelationship.id).with_for_update()))
     for relation in relationships:
+        s.execute(delete(SyntheticNotification).where(SyntheticNotification.relationship_id == relation.id))
         devices = list(s.scalars(select(SyntheticDevice).where(
             SyntheticDevice.relationship_id == relation.id
         ).order_by(SyntheticDevice.id).with_for_update()))
@@ -915,6 +1074,9 @@ def delete_synthetic_account(data: DeleteSyntheticAccount, identity = Depends(cl
     s.execute(delete(MonitoringConsent).where(MonitoringConsent.actor_id == user.id))
     s.execute(delete(SyntheticInvitation).where(
         (SyntheticInvitation.parent_id == user.id) | (SyntheticInvitation.child_id == user.id)))
+    s.execute(delete(NotificationDevice).where(NotificationDevice.user_id == user.id))
+    s.execute(delete(NotificationPreference).where(NotificationPreference.user_id == user.id))
+    s.execute(delete(SyntheticNotification).where(SyntheticNotification.parent_id == user.id))
     s.execute(delete(CloudSession).where(CloudSession.user_id == user.id))
     s.execute(delete(CloudUser).where(CloudUser.id == user.id))
     s.commit()

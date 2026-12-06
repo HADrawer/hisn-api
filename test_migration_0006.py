@@ -18,8 +18,11 @@ def test_guardian_migration_upgrades_fresh_database(tmp_path):
         assert 'privacy_audit_events' in tables
         assert 'api_rate_limits' in tables
         assert 'synthetic_deleted_batches' in tables
+        assert 'notification_devices' in tables
+        assert 'notification_preferences' in tables
+        assert 'synthetic_notifications' in tables
         with engine.connect() as connection:
-            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0009'
+            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0010'
     finally:
         engine.dispose()
 

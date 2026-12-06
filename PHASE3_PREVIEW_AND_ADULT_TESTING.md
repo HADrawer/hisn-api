@@ -29,11 +29,11 @@ python -m pytest postgres_tests/test_fictional_cloud.py -q
 ```
 
 The migration wrapper checks the Neon hostname and distinct endpoint IDs,
-requires verified TLS, checks the branch ID and revision 0005–0009, and runs
+requires verified TLS, checks the branch ID and revision 0005–0010, and runs
 Alembic on the same connection. Do not use plain `alembic upgrade head` unless
 the target and isolation have been independently verified: Alembic reads
 `DATABASE_URL`, which can otherwise point to Production. The PostgreSQL tests
-use fictional accounts and check revision 0009; no test is evidence of real
+use fictional accounts and check revision 0010; no test is evidence of real
 guardian verification. `preview_db.py` only reports counts and connectivity.
 
 ## Protected Vercel Preview
@@ -51,8 +51,44 @@ bypass to Flutter or source control. Deploy a Preview, check health and the
 fictional integration tests, and leave Production untouched.
 
 The cleanup endpoint requires an external scheduler allowed to invoke the
-protected Preview deployment with its authentication and cleanup token; no
-scheduler is configured here. Do not enable a Production cron for this test.
+protected Preview deployment. `python retention_scheduler.py` reads
+`HISN_PREVIEW_RETENTION_URL`, `HISN_PREVIEW_CLEANUP_TOKEN` and, if required,
+`HISN_PREVIEW_PROTECTION_BYPASS`. Schedule that command in a separately
+authorized environment with those secrets; none is configured here. Do not
+enable a Production cron for this test.
+
+## Firebase fictional notifications
+
+Create or select a Firebase test project, add Android app `com.hisn.app`, enable
+Cloud Messaging and Android notification permissions, and use a test device
+with supported Firebase services. Provide the app's **non-secret** Firebase
+configuration to a connected-development debug build via Dart defines
+`HISN_FIREBASE_API_KEY`, `HISN_FIREBASE_APP_ID`, `HISN_FIREBASE_SENDER_ID`, and
+`HISN_FIREBASE_PROJECT_ID`. Firebase client API keys are identifiers and must
+be restricted in Google Cloud; never put a service-account private key in the
+APK. Public beta and release builds do not enable this path.
+
+For protected Preview only, configure `HISN_NOTIFICATION_ENCRYPTION_KEY` as a
+Fernet key, `HISN_ENABLE_SYNTHETIC_FCM=1`, and
+`HISN_FIREBASE_CREDENTIALS_JSON` as a sensitive Firebase Admin service-account
+JSON secret with minimum required IAM permissions. Never print those values.
+Apply migration 0010 to the verified test branch first. In the parent connected
+screen grant notification permission and explicitly enable push. The sender
+contains only a generic demo message; history remains server-scoped. No push
+delivery has been verified without Firebase configuration.
+
+## Protected adult Gemini text smoke test
+
+For Preview only, configure `GEMINI_API_KEY`, `HISN_ADULT_GEMINI_PREVIEW=1`
+and a separate randomly generated `HISN_ADULT_DEVELOPER_TOKEN` of at least 32
+characters. Deploy behind Vercel deployment protection. The POST endpoint
+`/api/v1/dev/adult-gemini-smoke` requires the separate token in the
+`X-Adult-Developer-Token` header and accepts only `{"language":"en"}` or
+`{"language":"ar"}`; it sends a fixed adult-developer greeting rather than
+arbitrary content. Keep both tokens outside source, shell history and logs.
+It is disabled outside Preview and is not reachable through HISN child UI.
+No real-provider response has yet been verified. The endpoint's persistent
+rate limiter needs the migrated test database.
 
 ## Local Gemini Live experiment
 

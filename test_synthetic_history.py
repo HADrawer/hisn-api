@@ -72,6 +72,14 @@ def test_sixty_day_fixture_sync_is_authorized_deduplicated_and_analyzed(monkeypa
     assert result.status_code == 200 and result.json()['status'] == 'ready'
     assert result.json()['model']['observed_minutes'] == 360
     assert client.get(f'/api/v1/family/children/{relation}/analysis', headers=stranger).status_code == 404
+    notification = client.post(f'/api/v1/notifications/analysis/{relation}', headers=parent)
+    assert notification.status_code == 200 and notification.json()['created']
+    notification_id = notification.json()['id']
+    assert client.get('/api/v1/notifications', headers=stranger).json() == []
+    assert client.post(f'/api/v1/notifications/{notification_id}/read', headers=stranger).status_code == 404
+    assert client.post(f'/api/v1/notifications/{notification_id}/read', headers=parent).status_code == 200
+    assert client.get('/api/v1/notifications', headers=parent).json()[0]['read'] is True
     assert len(client.get('/api/v1/family/usage', headers=parent).json()) == 60
     assert client.delete(f'/api/v1/family/relationships/{relation}', headers=parent).status_code == 200
+    assert client.get('/api/v1/notifications', headers=parent).json() == []
     assert client.post('/api/v1/usage/batches', headers=headers, json=payload).status_code == 403
