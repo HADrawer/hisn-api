@@ -56,3 +56,28 @@ def test_adult_console_preserves_context_and_hides_provider_failures():
     assert turns_seen[2] == [('user', 'hello'), ('model', 'reply'), ('user', 'third')]
     assert 'sensitive provider detail' not in ''.join(output)
     assert 'unavailable' in ''.join(output).lower()
+
+
+def test_stream_handles_safety_blocks_and_explicit_cancellation():
+    from adult_testing.gemini_text import AdultGeminiText, ProviderError
+    async def run():
+        blocked = httpx.MockTransport(lambda _: httpx.Response(200, text='data: {"promptFeedback":{"blockReason":"SAFETY"}}\n\n'))
+        async with httpx.AsyncClient(transport=blocked) as client:
+            with pytest.raises(ProviderError, match='blocked'):
+                _ = [part async for part in AdultGeminiText('test', client).stream([('user', 'hello')])]
+        class Delayed(httpx.AsyncByteStream):
+            closed = False
+            async def __aiter__(self):
+                yield b'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}\n\n'
+                await asyncio.sleep(60)
+            async def aclose(self): self.closed = True
+        stream = Delayed()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))) as client:
+            generator = AdultGeminiText('test', client).stream([('user', 'hello')])
+            assert await anext(generator) == 'hello'
+            pending = asyncio.create_task(anext(generator))
+            await asyncio.sleep(0)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError): await pending
+            assert stream.closed
+    asyncio.run(run())
