@@ -606,6 +606,24 @@ def family_device_me(identity = Depends(family_device_current)):
     return {'device_id':device.id, 'profile_id':profile.id, 'name':profile.name, 'age':profile.age,
             'synthetic':True, 'real_monitoring_enabled':False}
 
+@app.post('/api/v1/family/device/renew', dependencies=[Depends(persistent_limit('family-device-renew', 30))])
+def renew_family_device(identity = Depends(family_device_current), s: Session = Depends(db)):
+    device, _ = identity
+    previous_hash = device.credential_hash
+    new_token = _new_refresh(device.id)
+    expires_at = int(time.time()) + 30 * 86400
+    changed = s.execute(update(FamilyDeviceSession).where(
+        FamilyDeviceSession.id == device.id,
+        FamilyDeviceSession.credential_hash == previous_hash,
+        FamilyDeviceSession.revoked.is_(False),
+        FamilyDeviceSession.expires_at > int(time.time()),
+    ).values(credential_hash=_refresh_hash(new_token), expires_at=expires_at))
+    if changed.rowcount != 1:
+        s.rollback()
+        raise HTTPException(401, 'Device unavailable')
+    s.commit()
+    return {'device_token': new_token, 'expires_at': expires_at, 'synthetic': True}
+
 @app.delete('/api/v1/family/device', status_code=204)
 def revoke_own_family_device(identity = Depends(family_device_current), s: Session = Depends(db)):
     device, _ = identity

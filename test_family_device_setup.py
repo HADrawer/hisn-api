@@ -26,6 +26,12 @@ def test_parent_setup_issues_one_restricted_revocable_fictional_device_session(m
     assert client.post('/api/v1/family/device-setup/complete', headers=setup_header, json={'profile_id':profile['id'], 'device_name':'Test phone', 'confirmed':True}).status_code == 401
     device = {'Authorization':'Bearer ' + selected.json()['device_token']}
     assert client.get('/api/v1/family/device/me', headers=device).json()['profile_id'] == profile['id']
+    renewed = client.post('/api/v1/family/device/renew', headers=device)
+    assert renewed.status_code == 200
+    assert renewed.json()['synthetic'] is True
+    assert client.post('/api/v1/family/device/renew', headers=device).status_code == 401
+    device = {'Authorization':'Bearer ' + renewed.json()['device_token']}
+    assert client.get('/api/v1/family/device/me', headers=device).json()['profile_id'] == profile['id']
     assert client.get('/api/v1/family/profiles', headers=device).status_code == 401
     assert client.get('/api/v1/family/device/me', headers=child).status_code == 401
     device_id = selected.json()['device_id']
