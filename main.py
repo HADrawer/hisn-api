@@ -11,7 +11,7 @@ from typing import Literal
 import jwt
 from fastapi import FastAPI, Depends, HTTPException, Header, Cookie, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator
 from pwdlib import PasswordHash
 from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, CheckConstraint, select, update, delete, text, func
 from sqlalchemy.exc import IntegrityError
@@ -71,6 +71,23 @@ class FamilyChildProfile(Base):
     age: Mapped[int] = mapped_column(Integer)
     importance: Mapped[int] = mapped_column(Integer, default=50)
     created_at: Mapped[int] = mapped_column(BigInteger)
+
+class FamilySetupAuthorization(Base):
+    __tablename__ = 'family_setup_authorizations'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    parent_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+
+class FamilyDeviceSession(Base):
+    __tablename__ = 'family_device_sessions'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(ForeignKey('family_child_profiles.id', ondelete='CASCADE'), index=True)
+    credential_hash: Mapped[str] = mapped_column(String(64))
+    device_name: Mapped[str] = mapped_column(String(80))
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
 
 class SyntheticInvitation(Base):
     __tablename__ = 'synthetic_invitations'
@@ -457,9 +474,13 @@ class FamilyProfilePatch(BaseModel):
         if value is not None and not value.strip(): raise ValueError('Name required')
         return value.strip() if value is not None else value
 
-def family_profile_view(profile):
+def family_profile_view(profile, s):
+    count = s.scalar(select(func.count()).select_from(FamilyDeviceSession).where(
+        FamilyDeviceSession.profile_id == profile.id, FamilyDeviceSession.revoked.is_(False),
+        FamilyDeviceSession.expires_at > int(time.time())))
     return {'id':profile.id, 'name':profile.name, 'age':profile.age,
-            'importance':profile.importance, 'device_status':'not_connected', 'synthetic':True}
+            'importance':profile.importance, 'device_count':count,
+            'device_status':'linked' if count else 'not_connected', 'synthetic':True}
 
 def owned_family_profile(s, parent, profile_id):
     profile = s.scalar(select(FamilyChildProfile).where(FamilyChildProfile.id == profile_id,
@@ -470,7 +491,7 @@ def owned_family_profile(s, parent, profile_id):
 @app.get('/api/v1/family/profiles')
 def list_family_profiles(identity = Depends(cloud_current), s: Session = Depends(db)):
     parent = cloud_role(identity, 'parent')
-    return [family_profile_view(row) for row in s.scalars(select(FamilyChildProfile).where(
+    return [family_profile_view(row, s) for row in s.scalars(select(FamilyChildProfile).where(
         FamilyChildProfile.parent_id == parent.id).order_by(FamilyChildProfile.created_at, FamilyChildProfile.id))]
 
 @app.post('/api/v1/family/profiles', status_code=201, dependencies=[Depends(persistent_limit('family-profiles', 30))])
@@ -479,7 +500,7 @@ def create_family_profile(data: FamilyProfileCreate, identity = Depends(cloud_cu
     row = FamilyChildProfile(id=str(uuid.uuid4()), parent_id=parent.id, name=data.name,
                              age=data.age, importance=data.importance, created_at=int(time.time()))
     s.add(row); s.commit()
-    return family_profile_view(row)
+    return family_profile_view(row, s)
 
 @app.patch('/api/v1/family/profiles/{profile_id}')
 def update_family_profile(profile_id: str, data: FamilyProfilePatch, identity = Depends(cloud_current), s: Session = Depends(db)):
@@ -488,13 +509,130 @@ def update_family_profile(profile_id: str, data: FamilyProfilePatch, identity = 
     if not values or any(value is None for value in values.values()): raise HTTPException(422, 'Invalid profile update')
     for key, value in values.items(): setattr(row, key, value)
     s.commit()
-    return family_profile_view(row)
+    return family_profile_view(row, s)
 
 @app.delete('/api/v1/family/profiles/{profile_id}', status_code=204)
 def delete_family_profile(profile_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
     row = owned_family_profile(s, cloud_role(identity, 'parent'), profile_id)
+    s.execute(delete(FamilyDeviceSession).where(FamilyDeviceSession.profile_id == row.id))
     s.delete(row); s.commit()
     return Response(status_code=204)
+
+class FamilySetupCredentials(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+
+class FamilySetupSelection(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    profile_id: str = Field(min_length=36, max_length=36)
+    device_name: str = Field(min_length=1, max_length=80)
+    confirmed: StrictBool
+
+    @field_validator('confirmed')
+    @classmethod
+    def require_confirmation(cls, value):
+        if not value:
+            raise ValueError('Confirmation is required')
+        return value
+
+    @field_validator('device_name')
+    @classmethod
+    def validate_device_name(cls, value):
+        if not value.strip():
+            raise ValueError('Device name is required')
+        return value.strip()
+
+@app.post('/api/v1/family/device-setup', dependencies=[Depends(persistent_limit('family-device-setup', 15))])
+def start_family_device_setup(data: FamilySetupCredentials, s: Session = Depends(db)):
+    synthetic_cloud_only()
+    parent = s.scalar(select(CloudUser).where(CloudUser.email == str(data.email).strip().lower(), CloudUser.role == 'parent'))
+    if not parent or not hasher.verify(data.password, parent.password_hash):
+        raise HTTPException(401, 'Invalid credentials')
+    setup_id = str(uuid.uuid4())
+    token = _new_refresh(setup_id)
+    expiry = int(time.time()) + 300
+    s.add(FamilySetupAuthorization(id=setup_id, parent_id=parent.id, token_hash=_refresh_hash(token), expires_at=expiry, used=False))
+    s.commit()
+    return {'setup_token':token, 'expires_at':expiry, 'synthetic':True}
+
+def family_setup_current(authorization: str = Header(default=''), s: Session = Depends(db)):
+    synthetic_cloud_only()
+    token = authorization[7:] if authorization.startswith('Bearer ') else ''
+    if len(token) > 256 or '.' not in token: raise HTTPException(401, 'Setup unavailable')
+    row = s.get(FamilySetupAuthorization, token.split('.', 1)[0])
+    if not row or row.used or row.expires_at <= int(time.time()) or not secrets.compare_digest(row.token_hash, _refresh_hash(token)):
+        raise HTTPException(401, 'Setup unavailable')
+    return row
+
+@app.get('/api/v1/family/device-setup/profiles')
+def family_setup_profiles(setup = Depends(family_setup_current), s: Session = Depends(db)):
+    rows = s.scalars(select(FamilyChildProfile).where(FamilyChildProfile.parent_id == setup.parent_id))
+    return [{'id':row.id, 'name':row.name, 'age':row.age, 'device_status':family_profile_view(row, s)['device_status'], 'synthetic':True} for row in rows]
+
+@app.post('/api/v1/family/device-setup/complete', status_code=201, dependencies=[Depends(persistent_limit('family-device-complete', 30))])
+def complete_family_setup(data: FamilySetupSelection, setup = Depends(family_setup_current), s: Session = Depends(db)):
+    profile = s.scalar(select(FamilyChildProfile).where(FamilyChildProfile.id == data.profile_id,
+                                                        FamilyChildProfile.parent_id == setup.parent_id))
+    if not profile: raise HTTPException(404, 'Profile unavailable')
+    consumed = s.execute(update(FamilySetupAuthorization).where(FamilySetupAuthorization.id == setup.id,
+        FamilySetupAuthorization.used.is_(False), FamilySetupAuthorization.expires_at > int(time.time())).values(used=True))
+    if consumed.rowcount != 1:
+        s.rollback(); raise HTTPException(401, 'Setup unavailable')
+    device_id = str(uuid.uuid4())
+    token = _new_refresh(device_id)
+    s.add(FamilyDeviceSession(id=device_id, profile_id=profile.id, credential_hash=_refresh_hash(token),
+                              device_name=data.device_name.strip(), expires_at=int(time.time()) + 30*86400, revoked=False))
+    try: s.commit()
+    except IntegrityError:
+        s.rollback(); raise HTTPException(409, 'Setup unavailable') from None
+    return {'device_id':device_id, 'device_token':token, 'profile_id':profile.id, 'synthetic':True,
+            'real_monitoring_enabled':False}
+
+def family_device_current(authorization: str = Header(default=''), s: Session = Depends(db)):
+    synthetic_cloud_only()
+    token = authorization[7:] if authorization.startswith('Bearer ') else ''
+    if len(token) > 256 or '.' not in token: raise HTTPException(401, 'Device unavailable')
+    device = s.get(FamilyDeviceSession, token.split('.', 1)[0])
+    if not device or device.revoked or device.expires_at <= int(time.time()) or not secrets.compare_digest(device.credential_hash, _refresh_hash(token)):
+        raise HTTPException(401, 'Device unavailable')
+    profile = s.get(FamilyChildProfile, device.profile_id)
+    if not profile: raise HTTPException(401, 'Device unavailable')
+    return device, profile
+
+@app.get('/api/v1/family/device/me')
+def family_device_me(identity = Depends(family_device_current)):
+    device, profile = identity
+    return {'device_id':device.id, 'profile_id':profile.id, 'name':profile.name, 'age':profile.age,
+            'synthetic':True, 'real_monitoring_enabled':False}
+
+@app.delete('/api/v1/family/device', status_code=204)
+def revoke_own_family_device(identity = Depends(family_device_current), s: Session = Depends(db)):
+    device, _ = identity
+    current = s.scalar(select(FamilyDeviceSession).where(FamilyDeviceSession.id == device.id).with_for_update())
+    if current:
+        current.revoked = True
+        current.credential_hash = _refresh_hash(_new_refresh(current.id))
+        s.commit()
+    return Response(status_code=204)
+
+@app.delete('/api/v1/family/devices/{device_id}', status_code=204)
+def revoke_family_device(device_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    device = s.scalar(select(FamilyDeviceSession).join(FamilyChildProfile).where(
+        FamilyDeviceSession.id == device_id, FamilyChildProfile.parent_id == parent.id).with_for_update())
+    if not device: raise HTTPException(404, 'Device unavailable')
+    device.revoked = True
+    device.credential_hash = _refresh_hash(_new_refresh(device.id))
+    s.commit()
+    return Response(status_code=204)
+
+@app.get('/api/v1/family/profiles/{profile_id}/devices')
+def list_family_devices(profile_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    profile = owned_family_profile(s, cloud_role(identity, 'parent'), profile_id)
+    rows = s.scalars(select(FamilyDeviceSession).where(FamilyDeviceSession.profile_id == profile.id,
+                                                        FamilyDeviceSession.revoked.is_(False)))
+    return [{'id':row.id, 'name':row.device_name, 'expires_at':row.expires_at, 'synthetic':True} for row in rows]
 
 @app.post('/api/v1/pairing/invitations', status_code=201, dependencies=[Depends(persistent_limit('pairing', 120))])
 def synthetic_invite(identity = Depends(cloud_current), s: Session = Depends(db)):
@@ -1099,6 +1237,9 @@ def delete_synthetic_account(data: DeleteSyntheticAccount, identity = Depends(cl
     s.execute(delete(NotificationDevice).where(NotificationDevice.user_id == user.id))
     s.execute(delete(NotificationPreference).where(NotificationPreference.user_id == user.id))
     s.execute(delete(SyntheticNotification).where(SyntheticNotification.parent_id == user.id))
+    profile_ids = select(FamilyChildProfile.id).where(FamilyChildProfile.parent_id == user.id)
+    s.execute(delete(FamilyDeviceSession).where(FamilyDeviceSession.profile_id.in_(profile_ids)))
+    s.execute(delete(FamilySetupAuthorization).where(FamilySetupAuthorization.parent_id == user.id))
     s.execute(delete(FamilyChildProfile).where(FamilyChildProfile.parent_id == user.id))
     s.execute(delete(CloudSession).where(CloudSession.user_id == user.id))
     s.execute(delete(CloudUser).where(CloudUser.id == user.id))

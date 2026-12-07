@@ -22,8 +22,10 @@ def test_guardian_migration_upgrades_fresh_database(tmp_path):
         assert 'notification_preferences' in tables
         assert 'synthetic_notifications' in tables
         assert 'family_child_profiles' in tables
+        assert 'family_device_sessions' in tables
+        assert 'family_setup_authorizations' in tables
         with engine.connect() as connection:
-            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0011'
+            assert connection.execute(text('select version_num from alembic_version')).scalar_one() == '0012'
     finally:
         engine.dispose()
 
