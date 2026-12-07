@@ -13,7 +13,7 @@ from fastapi import FastAPI, Depends, HTTPException, Header, Cookie, Response, R
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from pwdlib import PasswordHash
-from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, select, update, delete, text, func
+from sqlalchemy import create_engine, String, Integer, BigInteger, ForeignKey, Boolean, DateTime, Float, UniqueConstraint, CheckConstraint, select, update, delete, text, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 
@@ -59,6 +59,18 @@ class CloudSession(Base):
     refresh_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[int] = mapped_column(BigInteger)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+class FamilyChildProfile(Base):
+    """Fictional unpaired profile; never proof of guardianship or consent."""
+    __tablename__ = 'family_child_profiles'
+    __table_args__ = (CheckConstraint('age BETWEEN 1 AND 17', name='ck_family_profile_age'),
+                      CheckConstraint('importance BETWEEN 0 AND 100', name='ck_family_profile_importance'))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    parent_id: Mapped[str] = mapped_column(ForeignKey('cloud_users.id', ondelete='CASCADE'), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    age: Mapped[int] = mapped_column(Integer)
+    importance: Mapped[int] = mapped_column(Integer, default=50)
+    created_at: Mapped[int] = mapped_column(BigInteger)
 
 class SyntheticInvitation(Base):
     __tablename__ = 'synthetic_invitations'
@@ -423,6 +435,67 @@ def cloud_role(identity, role):
     if user.role != role: raise HTTPException(403, 'Role not permitted')
     return user
 
+class FamilyProfileCreate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    name: str = Field(min_length=1, max_length=80)
+    age: int = Field(ge=1, le=17)
+    importance: int = Field(default=50, ge=0, le=100)
+    @field_validator('name')
+    @classmethod
+    def clean_name(cls, value):
+        if not value.strip(): raise ValueError('Name required')
+        return value.strip()
+
+class FamilyProfilePatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    age: int | None = Field(default=None, ge=1, le=17)
+    importance: int | None = Field(default=None, ge=0, le=100)
+    @field_validator('name')
+    @classmethod
+    def clean_name(cls, value):
+        if value is not None and not value.strip(): raise ValueError('Name required')
+        return value.strip() if value is not None else value
+
+def family_profile_view(profile):
+    return {'id':profile.id, 'name':profile.name, 'age':profile.age,
+            'importance':profile.importance, 'device_status':'not_connected', 'synthetic':True}
+
+def owned_family_profile(s, parent, profile_id):
+    profile = s.scalar(select(FamilyChildProfile).where(FamilyChildProfile.id == profile_id,
+                                                        FamilyChildProfile.parent_id == parent.id))
+    if not profile: raise HTTPException(404, 'Profile unavailable')
+    return profile
+
+@app.get('/api/v1/family/profiles')
+def list_family_profiles(identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    return [family_profile_view(row) for row in s.scalars(select(FamilyChildProfile).where(
+        FamilyChildProfile.parent_id == parent.id).order_by(FamilyChildProfile.created_at, FamilyChildProfile.id))]
+
+@app.post('/api/v1/family/profiles', status_code=201, dependencies=[Depends(persistent_limit('family-profiles', 30))])
+def create_family_profile(data: FamilyProfileCreate, identity = Depends(cloud_current), s: Session = Depends(db)):
+    parent = cloud_role(identity, 'parent')
+    row = FamilyChildProfile(id=str(uuid.uuid4()), parent_id=parent.id, name=data.name,
+                             age=data.age, importance=data.importance, created_at=int(time.time()))
+    s.add(row); s.commit()
+    return family_profile_view(row)
+
+@app.patch('/api/v1/family/profiles/{profile_id}')
+def update_family_profile(profile_id: str, data: FamilyProfilePatch, identity = Depends(cloud_current), s: Session = Depends(db)):
+    row = owned_family_profile(s, cloud_role(identity, 'parent'), profile_id)
+    values = data.model_dump(exclude_unset=True)
+    if not values or any(value is None for value in values.values()): raise HTTPException(422, 'Invalid profile update')
+    for key, value in values.items(): setattr(row, key, value)
+    s.commit()
+    return family_profile_view(row)
+
+@app.delete('/api/v1/family/profiles/{profile_id}', status_code=204)
+def delete_family_profile(profile_id: str, identity = Depends(cloud_current), s: Session = Depends(db)):
+    row = owned_family_profile(s, cloud_role(identity, 'parent'), profile_id)
+    s.delete(row); s.commit()
+    return Response(status_code=204)
+
 @app.post('/api/v1/pairing/invitations', status_code=201, dependencies=[Depends(persistent_limit('pairing', 120))])
 def synthetic_invite(identity = Depends(cloud_current), s: Session = Depends(db)):
     parent = cloud_role(identity, 'parent')
@@ -765,20 +838,9 @@ def synthetic_analysis(relationship_id: str, identity = Depends(cloud_current), 
     result = summarize_history([(date.fromisoformat(day), minutes) for day, minutes in rows])
     return {**result, 'synthetic':True, 'data_source':'fictional_fixtures'}
 
-class NotificationTokenInput(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    token: str = Field(min_length=16, max_length=1024)
-
 class NotificationPreferenceInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     enabled: bool
-
-def notification_cipher():
-    from cryptography.fernet import Fernet
-    try:
-        return Fernet(os.environ['HISN_NOTIFICATION_ENCRYPTION_KEY'].encode('ascii'))
-    except (KeyError, ValueError, UnicodeError):
-        raise HTTPException(503, 'Notifications are not configured') from None
 
 class AdultSmokeRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -813,34 +875,6 @@ async def adult_gemini_smoke(data: AdultSmokeRequest, x_adult_developer_token: s
         return {'response':''.join(parts), 'adult_developer_only':True}
     except (ProviderError, ValueError):
         raise HTTPException(503, 'Developer provider unavailable') from None
-
-@app.put('/api/v1/notifications/device', dependencies=[Depends(persistent_limit('notification-device', 30))])
-def register_notification_device(data: NotificationTokenInput, identity = Depends(cloud_current), s: Session = Depends(db)):
-    parent = cloud_role(identity, 'parent')
-    session = identity[1]
-    digest = _refresh_hash(data.token)
-    existing = s.scalar(select(NotificationDevice).where(NotificationDevice.token_hash == digest))
-    if existing and existing.session_id != session.id:
-        raise HTTPException(409, 'Device unavailable')
-    encrypted = notification_cipher().encrypt(data.token.encode()).decode()
-    current = s.get(NotificationDevice, session.id)
-    if current:
-        current.token_hash, current.encrypted_token = digest, encrypted
-    else:
-        s.add(NotificationDevice(session_id=session.id, user_id=parent.id, token_hash=digest, encrypted_token=encrypted))
-    try:
-        s.commit()
-    except IntegrityError:
-        s.rollback()
-        raise HTTPException(409, 'Device unavailable') from None
-    return {'registered':True, 'synthetic':True}
-
-@app.delete('/api/v1/notifications/device', status_code=204)
-def remove_notification_device(identity = Depends(cloud_current), s: Session = Depends(db)):
-    cloud_role(identity, 'parent')
-    s.execute(delete(NotificationDevice).where(NotificationDevice.session_id == identity[1].id))
-    s.commit()
-    return Response(status_code=204)
 
 @app.get('/api/v1/notifications/preferences')
 def notification_preferences(identity = Depends(cloud_current), s: Session = Depends(db)):
@@ -887,18 +921,6 @@ def notify_fictional_analysis(relationship_id: str, identity = Depends(cloud_cur
                                 created_at=int(time.time()), is_read=False)
     s.add(row)
     s.commit()
-    # Push is optional and contains neither child identity nor activity values.
-    preference = s.get(NotificationPreference, parent.id)
-    if preference and preference.enabled:
-        from notification_sender import send_generic_notification
-        for device in s.scalars(select(NotificationDevice).join(CloudSession).where(
-                NotificationDevice.user_id == parent.id, CloudSession.revoked.is_(False),
-                CloudSession.expires_at > int(time.time()))):
-            try:
-                token = notification_cipher().decrypt(device.encrypted_token.encode()).decode()
-                send_generic_notification(token)
-            except Exception:
-                pass  # A failed push never prevents in-app history.
     return {'created':True, 'id':row.id, 'synthetic':True}
 
 @app.delete('/api/v1/family/relationships/{relationship_id}')
@@ -1077,6 +1099,7 @@ def delete_synthetic_account(data: DeleteSyntheticAccount, identity = Depends(cl
     s.execute(delete(NotificationDevice).where(NotificationDevice.user_id == user.id))
     s.execute(delete(NotificationPreference).where(NotificationPreference.user_id == user.id))
     s.execute(delete(SyntheticNotification).where(SyntheticNotification.parent_id == user.id))
+    s.execute(delete(FamilyChildProfile).where(FamilyChildProfile.parent_id == user.id))
     s.execute(delete(CloudSession).where(CloudSession.user_id == user.id))
     s.execute(delete(CloudUser).where(CloudUser.id == user.id))
     s.commit()

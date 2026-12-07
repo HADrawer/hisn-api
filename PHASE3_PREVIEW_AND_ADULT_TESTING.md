@@ -29,11 +29,11 @@ python -m pytest postgres_tests/test_fictional_cloud.py -q
 ```
 
 The migration wrapper checks the Neon hostname and distinct endpoint IDs,
-requires verified TLS, checks the branch ID and revision 0005–0010, and runs
+requires verified TLS, checks the branch ID and revision 0005–0011, and runs
 Alembic on the same connection. Do not use plain `alembic upgrade head` unless
 the target and isolation have been independently verified: Alembic reads
 `DATABASE_URL`, which can otherwise point to Production. The PostgreSQL tests
-use fictional accounts and check revision 0010; no test is evidence of real
+use fictional accounts and check revision 0011; no test is evidence of real
 guardian verification. `preview_db.py` only reports counts and connectivity.
 
 ## Protected Vercel Preview
@@ -57,25 +57,15 @@ protected Preview deployment. `python retention_scheduler.py` reads
 authorized environment with those secrets; none is configured here. Do not
 enable a Production cron for this test.
 
-## Firebase fictional notifications
+## Fictional notifications
 
-Create or select a Firebase test project, add Android app `com.hisn.app`, enable
-Cloud Messaging and Android notification permissions, and use a test device
-with supported Firebase services. Provide the app's **non-secret** Firebase
-configuration to a connected-development debug build via Dart defines
-`HISN_FIREBASE_API_KEY`, `HISN_FIREBASE_APP_ID`, `HISN_FIREBASE_SENDER_ID`, and
-`HISN_FIREBASE_PROJECT_ID`. Firebase client API keys are identifiers and must
-be restricted in Google Cloud; never put a service-account private key in the
-APK. Public beta and release builds do not enable this path.
-
-For protected Preview only, configure `HISN_NOTIFICATION_ENCRYPTION_KEY` as a
-Fernet key, `HISN_ENABLE_SYNTHETIC_FCM=1`, and
-`HISN_FIREBASE_CREDENTIALS_JSON` as a sensitive Firebase Admin service-account
-JSON secret with minimum required IAM permissions. Never print those values.
-Apply migration 0010 to the verified test branch first. In the parent connected
-screen grant notification permission and explicitly enable push. The sender
-contains only a generic demo message; history remains server-scoped. No push
-delivery has been verified without Firebase configuration.
+The parent app polls authorized fictional notification history and uses native
+Android notifications. Polling is inexact and may be delayed by Android. The
+old Firebase device table remains in migration history for non-destructive
+compatibility, but Firebase registration and sending are no longer used.
+Apply migrations through 0011 to the isolated test branch before using cloud history
+or parent-owned fictional profiles. Existing independent child accounts remain
+unchanged; these profiles are not linked to devices or guardian verification.
 
 ## Protected adult Gemini text smoke test
 

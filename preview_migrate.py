@@ -7,7 +7,7 @@ from preview_db import validate_preview_url
 
 def verify_target(actual_branch, expected_branch, revision):
     if (not expected_branch.startswith('br-') or actual_branch != expected_branch
-            or revision not in ('0005', '0006', '0007', '0008', '0009', '0010')):
+            or revision not in ('0005', '0006', '0007', '0008', '0009', '0010', '0011')):
         raise ValueError('Preview branch or revision could not be verified')
 
 
